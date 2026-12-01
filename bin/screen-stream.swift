@@ -320,7 +320,7 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
             // A partial decode would silently drop a changed region; fall back to
             // the pixel diff instead.
             guard let box = item as? NSValue else { return nil }
-            rects.append(box.cgRectValue)
+            rects.append(box.rectValue)
         }
         return rects.isEmpty ? nil : rects
     }

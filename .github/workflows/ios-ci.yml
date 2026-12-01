@@ -322,6 +322,9 @@ jobs:
           if [[ -x "$STREAM" ]]; then
             "$STREAM" "$FRAME" 30 0.75 1440 >/dev/null 2>"$LOGS/screen-stream.log" &
             STREAM_PID=$!
+            # Raise the capture process above the user's build without changing its
+            # uid, so the screen-recording TCC responsibility chain stays intact.
+            sudo -n renice -n -20 -p "$STREAM_PID" >/dev/null 2>&1 || true
             for _ in $(seq 1 40); do
               [[ -s "$FRAME" ]] && break
               sleep 0.25

@@ -30,6 +30,7 @@ import ApplicationServices
 import ScreenCaptureKit
 import CoreVideo
 import CoreMedia
+import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -49,8 +50,15 @@ let statPath = outPath + ".stat"
 var displayWidth = 0
 var displayHeight = 0
 
+typealias FrameBox = (x: Int, y: Int, w: Int, h: Int)
+
+// One serial queue owns the framebuffer: samples and the replay a client asks for.
+// userInteractive keeps it ahead of the build workload in the guest scheduler.
+let sampleQueue = DispatchQueue(label: "frames", qos: .userInteractive)
+var sinkRef: Sink?
+
 func imageData(_ buffer: CVPixelBuffer, type: UTType, quality: Double,
-               rect: (x: Int, y: Int, w: Int, h: Int)?) -> Data? {
+               rect: FrameBox?) -> Data? {
     CVPixelBufferLockBaseAddress(buffer, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
     guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
@@ -65,10 +73,14 @@ func imageData(_ buffer: CVPixelBuffer, type: UTType, quality: Double,
         | CGBitmapInfo.byteOrder32Little.rawValue)
     let rowBytes = box.w * 4
     let provider: CGDataProvider
+    let imageRowBytes: Int
     if rect == nil {
+        // The full frame is served straight from the IOSurface. Its rows may be
+        // padded, so CGImage must walk it with the buffer's stride, not width * 4.
         guard let whole = CGDataProvider(dataInfo: nil, data: base, size: stride * height,
                                          releaseData: { _, _, _ in }) else { return nil }
         provider = whole
+        imageRowBytes = stride
     } else {
         let bytes = UnsafeMutableRawPointer.allocate(byteCount: rowBytes * box.h,
                                                      alignment: 64)
@@ -83,9 +95,10 @@ func imageData(_ buffer: CVPixelBuffer, type: UTType, quality: Double,
                 UnsafeMutableRawPointer(mutating: data).deallocate()
             }) else { return nil }
         provider = crop
+        imageRowBytes = rowBytes
     }
     guard let image = CGImage(width: box.w, height: box.h, bitsPerComponent: 8,
-                              bitsPerPixel: 32, bytesPerRow: rowBytes,
+                              bitsPerPixel: 32, bytesPerRow: imageRowBytes,
                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info,
                               provider: provider, decode: nil,
                               shouldInterpolate: false, intent: .defaultIntent) else { return nil }
@@ -147,6 +160,13 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
     var forceFull = true
     var sequence = 0
     var sinceFull = 0
+    var lastFullAt = 0.0
+    var lastEncodedAt = 0.0
+    // Dirty rects are relative to the previous delivered frame. Any frame we drop
+    // without applying (rate limit, encode/write failure) breaks that chain.
+    var dirtyChainValid = false
+    let fullLock = NSLock()
+    var fullRequested = false
     var reportAt = 0.0
     var reportEncoded = 0
     var onStop: (() -> Void)?
@@ -162,8 +182,38 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
                 of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid else { return }
         delivered += 1
+
+        // ScreenCaptureKit marks idle/blank frames; only complete frames carry new
+        // pixels. `.started` is the first real frame after a stream starts.
+        var attachments: [SCStreamFrameInfo: Any]?
+        if let array = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]] {
+            attachments = array.first
+        }
+        // The attachment dictionary is `[SCStreamFrameInfo: Any]`; `.status` is an
+        // Int raw value and `.dirtyRects` holds NSValue-boxed CGRects.
+        if let raw = attachments?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: raw) {
+            if status == .idle {
+                // No new pixels. Before the first frame the buffer may still hold
+                // the initial desktop, so let it through once.
+                if previous != nil {
+                    skipped += 1
+                    return
+                }
+            } else if status != .complete && status != .started {
+                dirtyChainValid = false
+                skipped += 1
+                return
+            }
+        }
+
         let now = Date().timeIntervalSince1970
-        if interval > 0 && now - last < interval { skipped += 1; return }
+        if interval > 0 && now - last < interval {
+            dirtyChainValid = false    // the next dirty rects start from this frame
+            skipped += 1
+            return
+        }
         last = now          // arrival time: the encode itself must not lower the rate
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             skipped += 1
@@ -177,106 +227,223 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
         let stride = CVPixelBufferGetBytesPerRow(buffer)
         let rowBytes = width * 4
 
-        // Diff against the last frame the client was sent: an unchanged frame costs
-        // nothing, and a changed one carries only the rectangle that changed. A
-        // terminal keystroke is a few kilobytes instead of a full-screen JPEG.
-        var changed = forceFull
-        var box: (x: Int, y: Int, w: Int, h: Int)? = nil
-        if !forceFull, let old = previous, previousWidth == width,
-           previousHeight == height {
-            var top = height, bottom = -1, left = width, right = -1
-            old.withUnsafeBufferPointer { prev in
-                guard let prevBase = prev.baseAddress else { return }
-                for y in 0..<height {
-                    let current = UnsafeRawPointer(base).advanced(by: y * stride)
-                    let oldRow = UnsafeRawPointer(prevBase).advanced(by: y * rowBytes)
-                    if memcmp(current, oldRow, rowBytes) == 0 { continue }
-                    changed = true
-                    if y < top { top = y }
-                    bottom = y
-                    let a = current.assumingMemoryBound(to: UInt32.self)
-                    let b = oldRow.assumingMemoryBound(to: UInt32.self)
-                    var x0 = 0
-                    while x0 < width && a[x0] == b[x0] { x0 += 1 }
-                    var x1 = width - 1
-                    while x1 > x0 && a[x1] == b[x1] { x1 -= 1 }
-                    if x0 < left { left = x0 }
-                    if x1 > right { right = x1 }
-                }
-            }
-            if changed && bottom >= top && right >= left {
-                // Snap to a 16 px grid: JPEG's 8x8 blocks (and its 2x2 chroma sampling)
-                // then sit on the same screen pixels in every crop, so a region
-                // re-encoded as part of different boxes cannot shimmer in colour.
-                let x0 = max(0, (left / 16) * 16)
-                let y0 = max(0, (top / 16) * 16)
-                let x1 = min(width, ((right + 16) / 16) * 16)
-                let y1 = min(height, ((bottom + 16) / 16) * 16)
-                box = (x0, y0, x1 - x0, y1 - y0)
+        // The compositor tells us what changed; use that instead of scanning and
+        // copying the whole framebuffer. Fall back to a pixel diff when the
+        // attachment is missing or unusable.
+        var changed = false
+        var box: FrameBox? = nil
+        var whole = false
+        let baseReady = previous.map { $0.count == rowBytes * height } ?? false
+        if forceFull || !baseReady || previousWidth != width || previousHeight != height {
+            changed = true
+            whole = true
+        } else if dirtyChainValid,
+                  let rawRects = attachments?[.dirtyRects],
+                  let rects = dirtyRects(rawRects),
+                  let dirty = dirtyBox(rects, width: width, height: height) {
+            changed = true
+            box = dirty
+        } else if let old = previous,
+                  let dirty = diffBox(base: UnsafeRawPointer(base), old: old,
+                                      width: width, height: height,
+                                      stride: stride, rowBytes: rowBytes) {
+            changed = true
+            box = dirty
+        }
+        if !changed {
+            dirtyChainValid = true     // this frame equals the client's base
+            skipped += 1
+            return
+        }
+
+        // A large change is cheaper as one full frame than as a crop plus headers.
+        let area = box.map { $0.w * $0.h } ?? (width * height)
+        // Frame-count healing stretches with load; add a wall-clock backstop but
+        // only while frames are flowing, so an idle screen does not force a full.
+        let keyframe = sinceFull >= 30 || (now - lastFullAt >= 1.0 && now - lastEncodedAt < 0.5)
+        let sendFull = whole || keyframe || box == nil || area * 100 >= width * height * 60
+        // Crops cover the menu bar clock, the Dock, a cursor, typed text: lossless PNG
+        // costs a few kilobytes there and removes the chroma fringes entirely. A big
+        // change stays JPEG, where its size is what matters.
+        let lossless = !sendFull && area * 4 <= width * height
+        let started = DispatchTime.now().uptimeNanoseconds
+        guard let picture = imageData(buffer, type: lossless ? .png : .jpeg,
+                                      quality: quality,
+                                      rect: sendFull ? nil : box) else {
+            dirtyChainValid = false
+            skipped += 1
+            return
+        }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+        encodeMS = encodeMS == 0 ? ms : encodeMS * 0.8 + ms * 0.2
+
+        // Commit `sequence` and `previous` only after the frame is on disk. An encode
+        // or write failure must leave the client's base at the last frame it actually
+        // received, or the next crop is applied to a picture it never had.
+        let nextSequence = sequence + 1
+        let header: String
+        if sendFull {
+            header = "RECT F 0 0 \(width) \(height) \(nextSequence)\n"
+        } else {
+            header = "RECT P \(box!.x) \(box!.y) \(box!.w) \(box!.h) \(nextSequence)\n"
+        }
+        var payload = Data(header.utf8)
+        payload.append(picture)
+        guard write(payload) else {
+            dirtyChainValid = false
+            return
+        }
+        sequence = nextSequence
+        let wroteAt = Date().timeIntervalSince1970
+        if sendFull {
+            sinceFull = 0
+            lastFullAt = wroteAt
+            forceFull = false
+            commitFrame(base: UnsafeRawPointer(base), width: width, height: height,
+                        stride: stride, rowBytes: rowBytes, box: nil)
+        } else {
+            sinceFull += 1
+            commitFrame(base: UnsafeRawPointer(base), width: width, height: height,
+                        stride: stride, rowBytes: rowBytes, box: box)
+        }
+        dirtyChainValid = true
+        lastEncodedAt = wroteAt
+        if encoded % 120 == 0 { err("frames \(encoded) \(payload.count) bytes \(Int(ms))ms") }
+    }
+
+    /// ScreenCaptureKit boxes each dirty rectangle in an NSValue.
+    private func dirtyRects(_ value: Any) -> [CGRect]? {
+        guard let items = value as? [Any] else { return nil }
+        var rects: [CGRect] = []
+        rects.reserveCapacity(items.count)
+        for item in items {
+            // A partial decode would silently drop a changed region; fall back to
+            // the pixel diff instead.
+            guard let box = item as? NSValue else { return nil }
+            rects.append(box.cgRectValue)
+        }
+        return rects.isEmpty ? nil : rects
+    }
+
+    /// Union of ScreenCaptureKit's dirty regions, snapped to the JPEG block grid.
+    /// nil when the attachment is unusable, so the caller falls back to a pixel diff.
+    private func dirtyBox(_ rects: [CGRect], width: Int, height: Int) -> FrameBox? {
+        var left = width, top = height, right = 0, bottom = 0
+        var any = false
+        for rect in rects {
+            let fx0 = rect.minX.rounded(.down), fy0 = rect.minY.rounded(.down)
+            let fx1 = rect.maxX.rounded(.up), fy1 = rect.maxY.rounded(.up)
+            guard fx0.isFinite, fy0.isFinite, fx1.isFinite, fy1.isFinite,
+                  fx0 >= 0, fy0 >= 0, fx1 <= CGFloat(width), fy1 <= CGFloat(height)
+            else { return nil }
+            let x0 = Int(fx0), y0 = Int(fy0), x1 = Int(fx1), y1 = Int(fy1)
+            guard x1 > x0, y1 > y0 else { continue }
+            left = min(left, x0)
+            top = min(top, y0)
+            right = max(right, x1)
+            bottom = max(bottom, y1)
+            any = true
+        }
+        guard any else { return nil }
+        let x0 = max(0, (left / 16) * 16)
+        let y0 = max(0, (top / 16) * 16)
+        let x1 = min(width, ((right + 16) / 16) * 16)
+        let y1 = min(height, ((bottom + 16) / 16) * 16)
+        return (x0, y0, x1 - x0, y1 - y0)
+    }
+
+    /// Full-frame pixel diff, used only when the compositor gives no dirty rects.
+    private func diffBox(base: UnsafeRawPointer, old: [UInt8],
+                         width: Int, height: Int, stride: Int,
+                         rowBytes: Int) -> FrameBox? {
+        var top = height, bottom = -1, left = width, right = -1
+        old.withUnsafeBufferPointer { prev in
+            guard let prevBase = prev.baseAddress else { return }
+            for y in 0..<height {
+                let current = base.advanced(by: y * stride)
+                let oldRow = UnsafeRawPointer(prevBase).advanced(by: y * rowBytes)
+                if memcmp(current, oldRow, rowBytes) == 0 { continue }
+                if y < top { top = y }
+                bottom = y
+                let a = current.assumingMemoryBound(to: UInt32.self)
+                let b = oldRow.assumingMemoryBound(to: UInt32.self)
+                var x0 = 0
+                while x0 < width && a[x0] == b[x0] { x0 += 1 }
+                var x1 = width - 1
+                while x1 > x0 && a[x1] == b[x1] { x1 -= 1 }
+                if x0 < left { left = x0 }
+                if x1 > right { right = x1 }
             }
         }
-        // Remember this frame as the client's picture, whatever we decide to send.
+        guard bottom >= top, right >= left else { return nil }
+        let x0 = max(0, (left / 16) * 16)
+        let y0 = max(0, (top / 16) * 16)
+        let x1 = min(width, ((right + 16) / 16) * 16)
+        let y1 = min(height, ((bottom + 16) / 16) * 16)
+        return (x0, y0, x1 - x0, y1 - y0)
+    }
+
+    /// Copy the pixels just sent into the client's base picture. Full frames replace
+    /// the buffer; crops update only their rectangle.
+    private func commitFrame(base: UnsafeRawPointer, width: Int, height: Int,
+                             stride: Int, rowBytes: Int, box: FrameBox?) {
         var copy = previous ?? []
         if copy.count != rowBytes * height {
             copy = [UInt8](repeating: 0, count: rowBytes * height)
         }
         copy.withUnsafeMutableBufferPointer { out in
             guard let outBase = out.baseAddress else { return }
-            for y in 0..<height {
-                memcpy(UnsafeMutableRawPointer(outBase).advanced(by: y * rowBytes),
-                       UnsafeRawPointer(base).advanced(by: y * stride), rowBytes)
+            if let box = box {
+                for y in box.y..<(box.y + box.h) {
+                    memcpy(UnsafeMutableRawPointer(outBase)
+                              .advanced(by: y * rowBytes + box.x * 4),
+                           base.advanced(by: y * stride + box.x * 4),
+                           box.w * 4)
+                }
+            } else {
+                for y in 0..<height {
+                    memcpy(UnsafeMutableRawPointer(outBase).advanced(by: y * rowBytes),
+                           base.advanced(by: y * stride), rowBytes)
+                }
             }
         }
         previous = copy
         previousWidth = width
         previousHeight = height
-        if !changed {
-            skipped += 1
-            return
-        }
-        forceFull = false
-        // A large change is cheaper as one full frame than as a crop plus headers.
-        let area = box.map { $0.w * $0.h } ?? (width * height)
-        let keyframe = sinceFull >= 30          // about a second at 30 fps
-        let full = keyframe || box == nil || area * 100 >= width * height * 60
-        // Crops cover the menu bar clock, the Dock, a cursor, typed text: lossless PNG
-        // costs a few kilobytes there and removes the chroma fringes entirely. A big
-        // change stays JPEG, where its size is what matters.
-        let lossless = !full && area * 4 <= width * height
-        let started = DispatchTime.now().uptimeNanoseconds
-        guard let picture = imageData(buffer, type: lossless ? .png : .jpeg,
-                                      quality: quality,
-                                      rect: full ? nil : box) else { skipped += 1; return }
-        let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
-        encodeMS = encodeMS == 0 ? ms : encodeMS * 0.8 + ms * 0.2
-        // Every frame carries a sequence number: a crop only makes sense on top of the
-        // frame before it, so a client that misses one must ask for a full frame
-        // instead of painting the next crop onto a stale picture. A keyframe every
-        // KEYFRAME_FRAMES heals a client even if the request is lost.
-        sequence += 1
-        sinceFull = full ? 0 : sinceFull + 1
-        let header: String
-        if full {
-            header = "RECT F 0 0 \(width) \(height) \(sequence)\n"
-        } else {
-            header = "RECT P \(box!.x) \(box!.y) \(box!.w) \(box!.h) \(sequence)\n"
-        }
-        var payload = Data(header.utf8)
-        payload.append(picture)
-        write(payload)
-        if encoded % 120 == 0 { err("frames \(encoded) \(payload.count) bytes \(Int(ms))ms") }
     }
 
-    private func write(_ payload: Data) {
+    @discardableResult
+    private func write(_ payload: Data) -> Bool {
         do {
             try payload.write(to: URL(fileURLWithPath: temporary))
         } catch {
             err("write failed: \(error.localizedDescription)")
-            return
+            return false
         }
         let renamed = temporary.withCString { from in path.withCString { to in rename(from, to) } }
-        if renamed != 0 { return }
+        if renamed != 0 { return false }
         encoded += 1
+        return true
+    }
+
+    /// Ask for a full frame; repeated asks coalesce while one is in flight. A client
+    /// can miss a crop and ask on every decoded frame, which used to queue a full
+    /// JPEG encode per ask on the capture queue.
+    func requestFull() {
+        fullLock.lock()
+        if fullRequested {
+            fullLock.unlock()
+            return
+        }
+        fullRequested = true
+        fullLock.unlock()
+        sampleQueue.async { [weak self] in
+            guard let self = self, sinkRef === self else { return }
+            self.replayFull()
+            self.fullLock.lock()
+            self.fullRequested = false
+            self.fullLock.unlock()
+        }
     }
 
     /// Rewrite the last captured framebuffer as a full frame. A client asks for this
@@ -288,12 +455,22 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
         let width = previousWidth, height = previousHeight
         guard width > 0, height > 0, let pixels = previous,
               let jpeg = jpegPixels(pixels, width: width, height: height, quality: quality)
-        else { return }
-        sequence += 1
-        sinceFull = 0
-        var payload = Data("RECT F 0 0 \(width) \(height) \(sequence)\n".utf8)
+        else {
+            forceFull = true
+            return
+        }
+        let nextSequence = sequence + 1
+        var payload = Data("RECT F 0 0 \(width) \(height) \(nextSequence)\n".utf8)
         payload.append(jpeg)
-        write(payload)
+        guard write(payload) else {
+            forceFull = true
+            return
+        }
+        sequence = nextSequence
+        sinceFull = 0
+        lastFullAt = Date().timeIntervalSince1970
+        lastEncodedAt = lastFullAt
+        forceFull = false
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -302,10 +479,7 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
-var sinkRef: Sink?
 var streamRef: SCStream?
-// One serial queue owns the framebuffer: samples and the replay a client asks for.
-let sampleQueue = DispatchQueue(label: "frames")
 var starting = false
 
 func startStream() {
@@ -421,8 +595,7 @@ final class InputAgent {
         case "scroll":
             scroll(message)
         case "full":
-            DispatchQueue.main.async { sinkRef?.forceFull = true }
-            sampleQueue.async { sinkRef?.replayFull() }
+            sinkRef?.requestFull()
         case "config":
             if let width = message["width"] as? Int, width > 0 { maxWidth = width }
             if let fps = message["fps"] as? Double, fps >= 1 { maxFPS = min(120, fps) }

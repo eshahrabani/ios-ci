@@ -147,12 +147,17 @@ func jpegPixels(_ pixels: [UInt8], width: Int, height: Int, quality: Double) -> 
 final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
     let path: String
     let temporary: String
-    let interval: Double
-    let quality: Double
+    var interval: Double
+    var quality: Double
     var last = 0.0
     var encoded = 0
     var delivered = 0
     var skipped = 0
+    var skipIdle = 0
+    var skipRate = 0
+    var skipUnchanged = 0
+    var skipEncode = 0
+    var skipWrite = 0
     var encodeMS = 0.0
     var previous: [UInt8]?
     var previousWidth = 0
@@ -178,6 +183,12 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
         self.quality = quality
     }
 
+    /// Apply a live /config change on the framebuffer queue.
+    func setRate(_ maxFPS: Double, quality newQuality: Double) {
+        interval = maxFPS > 0 ? 1.0 / maxFPS : 0
+        quality = newQuality
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid else { return }
@@ -199,11 +210,13 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
                 // the initial desktop, so let it through once.
                 if previous != nil {
                     skipped += 1
+                    skipIdle += 1
                     return
                 }
             } else if status != .complete && status != .started {
                 dirtyChainValid = false
                 skipped += 1
+                skipIdle += 1
                 return
             }
         }
@@ -212,6 +225,7 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
         if interval > 0 && now - last < interval {
             dirtyChainValid = false    // the next dirty rects start from this frame
             skipped += 1
+            skipRate += 1
             return
         }
         last = now          // arrival time: the encode itself must not lower the rate
@@ -253,6 +267,7 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
         if !changed {
             dirtyChainValid = true     // this frame equals the client's base
             skipped += 1
+            skipUnchanged += 1
             return
         }
 
@@ -272,6 +287,7 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
                                       rect: sendFull ? nil : box) else {
             dirtyChainValid = false
             skipped += 1
+            skipEncode += 1
             return
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
@@ -418,10 +434,16 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
             try payload.write(to: URL(fileURLWithPath: temporary))
         } catch {
             err("write failed: \(error.localizedDescription)")
+            skipped += 1
+            skipWrite += 1
             return false
         }
         let renamed = temporary.withCString { from in path.withCString { to in rename(from, to) } }
-        if renamed != 0 { return false }
+        if renamed != 0 {
+            skipped += 1
+            skipWrite += 1
+            return false
+        }
         encoded += 1
         return true
     }
@@ -456,6 +478,8 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
         guard width > 0, height > 0, let pixels = previous,
               let jpeg = jpegPixels(pixels, width: width, height: height, quality: quality)
         else {
+            skipped += 1
+            skipEncode += 1
             forceFull = true
             return
         }
@@ -479,8 +503,28 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
+final class ConfigOutcome {
+    var error: Error?
+}
+
 var streamRef: SCStream?
 var starting = false
+let configQueue = DispatchQueue(label: "config")
+
+func makeConfiguration(displayWidth sourceWidth: Int,
+                       displayHeight sourceHeight: Int) -> SCStreamConfiguration {
+    let configuration = SCStreamConfiguration()
+    let scale = min(1.0, Double(maxWidth) / Double(sourceWidth))
+    configuration.width = max(2, Int(Double(sourceWidth) * scale))
+    configuration.height = max(2, Int(Double(sourceHeight) * scale))
+    configuration.minimumFrameInterval = CMTime(value: 1,
+        timescale: CMTimeScale(max(1, Int(maxFPS))))
+    // 3 is the documented minimum; 2 drops frames when the encoder is descheduled.
+    configuration.queueDepth = 3
+    configuration.pixelFormat = kCVPixelFormatType_32BGRA
+    configuration.showsCursor = true
+    return configuration
+}
 
 func startStream() {
     if starting { return }
@@ -494,23 +538,16 @@ func startStream() {
                 err("no displays")
                 exit(2)
             }
-            let configuration = SCStreamConfiguration()
-            let scale = min(1.0, Double(maxWidth) / Double(display.width))
-            configuration.width = max(2, Int(Double(display.width) * scale))
-            configuration.height = max(2, Int(Double(display.height) * scale))
-            configuration.minimumFrameInterval = CMTime(value: 1,
-                timescale: CMTimeScale(max(1, Int(maxFPS))))
-            configuration.queueDepth = 2
-            configuration.pixelFormat = kCVPixelFormatType_32BGRA
-            configuration.showsCursor = true
+            displayWidth = display.width
+            displayHeight = display.height
+            let configuration = makeConfiguration(displayWidth: display.width,
+                                                  displayHeight: display.height)
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let sink = Sink(path: outPath, maxFPS: maxFPS, quality: quality)
             sink.onStop = {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { startStream() }
             }
             sinkRef = sink
-            displayWidth = display.width
-            displayHeight = display.height
             if let old = streamRef { try? await old.stopCapture() }
             let stream = SCStream(filter: filter, configuration: configuration, delegate: sink)
             streamRef = stream
@@ -521,6 +558,42 @@ func startStream() {
         } catch {
             err("start failed: \(error.localizedDescription); retrying")
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { startStream() }
+        }
+    }
+}
+
+/// Apply /config without recreating SCStream. Restarting used to reset the frame
+/// sequence, drop the counters, and force a full frame on every tuner step.
+func applyConfig() {
+    configQueue.async {
+        guard displayWidth > 0, displayHeight > 0 else {
+            DispatchQueue.main.async { startStream() }
+            return
+        }
+        guard let stream = streamRef else {
+            DispatchQueue.main.async { startStream() }
+            return
+        }
+        let configuration = makeConfiguration(displayWidth: displayWidth,
+                                              displayHeight: displayHeight)
+        let fps = maxFPS
+        let nextQuality = quality
+        let done = DispatchSemaphore(value: 0)
+        let outcome = ConfigOutcome()
+        stream.updateConfiguration(configuration) { error in
+            outcome.error = error
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 5.0) == .timedOut {
+            err("reconfigure timed out")
+        } else if let failure = outcome.error {
+            err("reconfigure failed: \(failure.localizedDescription)")
+        } else {
+            err("reconfigured \(configuration.width)x\(configuration.height) at \(Int(fps)) fps")
+        }
+        // A size change makes the next captured buffer full via its dimensions.
+        sampleQueue.async {
+            sinkRef?.setRate(fps, quality: nextQuality)
         }
     }
 }
@@ -600,7 +673,7 @@ final class InputAgent {
             if let width = message["width"] as? Int, width > 0 { maxWidth = width }
             if let fps = message["fps"] as? Double, fps >= 1 { maxFPS = min(120, fps) }
             if let value = message["quality"] as? Double { quality = max(0.2, min(0.95, value)) }
-            DispatchQueue.main.async { startStream() }
+            applyConfig()
         default:
             break
         }
@@ -727,11 +800,18 @@ func writeStat() {
     let now = Date().timeIntervalSince1970
     var fps = 0.0
     var encoded = 0, delivered = 0, skipped = 0
+    var skipIdle = 0, skipRate = 0, skipUnchanged = 0
+    var skipEncode = 0, skipWrite = 0
     var ms = 0.0
     if let sink = sinkRef {
         encoded = sink.encoded
         delivered = sink.delivered
         skipped = sink.skipped
+        skipIdle = sink.skipIdle
+        skipRate = sink.skipRate
+        skipUnchanged = sink.skipUnchanged
+        skipEncode = sink.skipEncode
+        skipWrite = sink.skipWrite
         ms = (sink.encodeMS * 10).rounded() / 10
         if sink.reportAt > 0, now > sink.reportAt {
             fps = Double(encoded - sink.reportEncoded) / (now - sink.reportAt)
@@ -742,6 +822,9 @@ func writeStat() {
     let stat: [String: Any] = ["fps": (fps * 10).rounded() / 10,
                                "encoded": encoded, "delivered": delivered,
                                "skipped": skipped, "ms": ms,
+                               "skip_idle": skipIdle, "skip_rate": skipRate,
+                               "skip_unchanged": skipUnchanged,
+                               "skip_encode": skipEncode, "skip_write": skipWrite,
                                "dw": displayWidth, "dh": displayHeight]
     if let data = try? JSONSerialization.data(withJSONObject: stat) {
         try? data.write(to: URL(fileURLWithPath: statPath))

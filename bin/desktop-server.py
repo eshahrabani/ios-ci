@@ -976,6 +976,7 @@ function needFull(urgent) {
   send({t: 'full'});
 }
 let streamWidth = 0, tuningAt = 0, stepDirection = 0, stepAt = 0;
+let tuneSlow = 0, tuneFast = 0;
 let arrivalAt = [], displayWidth = 0;
 // A slow client paints far below the rate frames arrive, and every frame costs pixels
 // twice over: once to decode and once to fill the canvas. Compare what arrived with
@@ -984,21 +985,32 @@ let arrivalAt = [], displayWidth = 0;
 // display's own width instead of stopping at an arbitrary cap.
 function tune() {
   const now = performance.now();
-  arrivalAt = arrivalAt.filter(t => now - t <= 2000);
-  if (now - tuningAt < 6000 || !streamWidth || arrivalAt.length < 8) return;
-  const arrived = arrivalAt.length / 2;
-  const shown = shownAt.filter(t => now - t <= 2000).length / 2;
+  arrivalAt = arrivalAt.filter(t => now - t <= 4000);
+  if (now - tuningAt < 10000 || !streamWidth || arrivalAt.length < 12) return;
+  const arrived = arrivalAt.length / 4;
+  const shown = shownAt.filter(t => now - t <= 4000).length / 4;
   const cap = Math.max(560, Math.min(displayWidth || 960, 1440));
   let next = streamWidth;
-  if (shown < arrived * 0.6) next = Math.max(560, Math.round(streamWidth * 0.8 / 40) * 40);
-  else if (streamWidth < cap) next = Math.min(cap, Math.round(streamWidth * 1.15 / 40) * 40);
+  const slow = shown < arrived * 0.55;
+  const fast = shown >= arrived * 0.9;
+  tuneSlow = slow ? tuneSlow + 1 : 0;
+  tuneFast = fast ? tuneFast + 1 : 0;
+  if (tuneSlow >= 2) {
+    next = Math.max(560, Math.round(streamWidth * 0.8 / 40) * 40);
+  } else if (tuneFast >= 4 && streamWidth < cap) {
+    next = Math.min(cap, Math.round(streamWidth * 1.15 / 40) * 40);
+  } else {
+    return;
+  }
   if (next === streamWidth) return;
-  // The restart itself starves the next window, so never reverse a step within 20 s.
+  // A size change forces one full frame; never reverse direction within 30 s.
   const up = next > streamWidth;
-  if (stepDirection !== 0 && (up !== (stepDirection > 0)) && now - stepAt < 20000) return;
+  if (stepDirection !== 0 && (up !== (stepDirection > 0)) && now - stepAt < 30000) return;
   tuningAt = now;
   stepDirection = up ? 1 : -1;
   stepAt = now;
+  tuneSlow = 0;
+  tuneFast = 0;
   streamWidth = next;
   fetch('/config?width=' + next + '&t=' + encodeURIComponent(token));
 }
@@ -1043,7 +1055,7 @@ async function drawFrame(bytes) {
     lastSeq = seq;
     const now = performance.now();
     shownAt.push(now);
-    while (shownAt.length && now - shownAt[0] > 2000) shownAt.shift();
+    while (shownAt.length && now - shownAt[0] > 4000) shownAt.shift();
   } finally {
     bmp.close();
   }
@@ -1398,6 +1410,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            "age": round(now - stamp, 1) if stamp and data else None,
                            "ms": stat.get("ms"), "delivered": stat.get("delivered"),
                            "encoded": stat.get("encoded"), "skipped": stat.get("skipped"),
+                           "skip_idle": stat.get("skip_idle"),
+                           "skip_rate": stat.get("skip_rate"),
+                           "skip_unchanged": stat.get("skip_unchanged"),
+                           "skip_encode": stat.get("skip_encode"),
+                           "skip_write": stat.get("skip_write"),
                            "dw": stat.get("dw"), "dh": stat.get("dh"),
                            "tools": tools}
             return self.send(json.dumps(payload), kind="application/json")

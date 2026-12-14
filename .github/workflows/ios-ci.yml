@@ -244,6 +244,29 @@ jobs:
           fi
           echo "PHONE_BRIDGE=$PHONE_BRIDGE" >> "$GITHUB_ENV"
 
+          # The remoted hook lets the stock daemon expose its Bonjour peer backend
+          # for the private feth link; it is only loaded into remoted.
+          PHONE_REMOTED_HOOK=/tmp/ios-ci-remoted-hook.dylib
+          rm -f "$PHONE_REMOTED_HOOK"
+          if curl -fsSL "https://raw.githubusercontent.com/${SERVER_REPO}/${SERVER_SHA}/bin/phone-bridge-remoted-hook.c" \
+              -o "$RUNNER_TEMP/phone-bridge-remoted-hook.c"; then
+            HOOK_ARCH=x86_64
+            if [[ "$(uname -m)" == "arm64" ]]; then HOOK_ARCH=arm64e; fi
+            if xcrun clang -arch "$HOOK_ARCH" -dynamiclib -o "$PHONE_REMOTED_HOOK" \
+                "$RUNNER_TEMP/phone-bridge-remoted-hook.c" > "$LOGS/phone-hook-build.log" 2>&1 \
+                && codesign -s - -f "$PHONE_REMOTED_HOOK" >> "$LOGS/phone-hook-build.log" 2>&1 \
+                && chmod 0755 "$PHONE_REMOTED_HOOK"; then
+              echo "remoted hook built: $PHONE_REMOTED_HOOK ($HOOK_ARCH)"
+            else
+              echo "warning: could not build the remoted hook"
+              tail -30 "$LOGS/phone-hook-build.log" 2>/dev/null || true
+              rm -f "$PHONE_REMOTED_HOOK"
+            fi
+          else
+            echo "warning: could not fetch bin/phone-bridge-remoted-hook.c"
+          fi
+          echo "PHONE_REMOTED_HOOK=$PHONE_REMOTED_HOOK" >> "$GITHUB_ENV"
+
       # This step is the session: it opens the desktop, proves frames and input work,
       # and then holds the VM for the requested minutes. Captures run from this shell
       # because it carries the image's screen-recording grant: the console session is a
@@ -268,6 +291,7 @@ jobs:
           fi
           STREAM="${STREAM:-$RUNNER_TEMP/screen-stream}"
           PHONE_BRIDGE="${PHONE_BRIDGE:-$RUNNER_TEMP/phone-bridge-mac}"
+          PHONE_REMOTED_HOOK="${PHONE_REMOTED_HOOK:-}"
 
           sudo pmset -a displaysleep 0 sleep 0 disksleep 0 || true
           caffeinate -u -t 2 || true
@@ -322,7 +346,7 @@ jobs:
           PHONE_BRIDGE_LOG="/tmp/ios-ci-phone-bridge.log"
           if [[ -x "$PHONE_BRIDGE" ]]; then
             sudo nohup "$PHONE_BRIDGE" "$HOST" 6081 "$SESSION_TOKEN_HASH" \
-              /tmp/ios-ci-phone-bridge.json < /dev/null > "$PHONE_BRIDGE_LOG" 2>&1 &
+              /tmp/ios-ci-phone-bridge.json "$PHONE_REMOTED_HOOK" < /dev/null > "$PHONE_BRIDGE_LOG" 2>&1 &
             for _ in $(seq 1 40); do
               sudo lsof -iTCP:6081 -sTCP:LISTEN >/dev/null 2>&1 && break
               sleep 0.25

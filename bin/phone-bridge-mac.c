@@ -90,6 +90,13 @@ static int g_connected = 0;
 static const char *g_listen_ip = "";
 static int g_listen_port = 0;
 static const char *g_expected_hash = "";
+static const char *g_hook_path = "";
+static int g_mdns_fd = -1;
+static int g_mdns_ifindex = 0;
+static struct sockaddr_in6 g_mdns_dest;
+static unsigned char g_device_v6[16];
+static int g_device_v6_set = 0;
+static double g_last_mdns_advert = 0.0;
 
 static void on_signal(int sig) {
     (void)sig;
@@ -279,6 +286,206 @@ static int run_ifconfig_inet6(const char *iface, const char *addr) {
     return -1;
 }
 
+static double now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
+}
+
+#ifdef SO_REUSEPORT
+#define PHONE_BRIDGE_REUSEPORT SO_REUSEPORT
+#else
+#define PHONE_BRIDGE_REUSEPORT 0x0200
+#endif
+
+static size_t dns_put16(unsigned char *out, size_t off, size_t cap, uint16_t v) {
+    if (off + 2 > cap) return 0;
+    out[off] = (unsigned char)(v >> 8);
+    out[off + 1] = (unsigned char)(v & 0xff);
+    return off + 2;
+}
+
+static size_t dns_put32(unsigned char *out, size_t off, size_t cap, uint32_t v) {
+    if (off + 4 > cap) return 0;
+    out[off] = (unsigned char)(v >> 24);
+    out[off + 1] = (unsigned char)(v >> 16);
+    out[off + 2] = (unsigned char)(v >> 8);
+    out[off + 3] = (unsigned char)(v & 0xff);
+    return off + 4;
+}
+
+static size_t dns_put_name(unsigned char *out, size_t off, size_t cap, const char *name) {
+    const char *p = name;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t len = dot ? (size_t)(dot - p) : strlen(p);
+        if (len == 0) {
+            if (dot && dot[1] == '\0') break;
+            return 0;
+        }
+        if (len > 63 || off + 1 + len >= cap) return 0;
+        out[off++] = (unsigned char)len;
+        memcpy(out + off, p, len);
+        off += len;
+        p += len;
+        if (*p == '.') p++;
+    }
+    if (off >= cap) return 0;
+    out[off++] = 0;
+    return off;
+}
+
+static size_t dns_put_rr(unsigned char *buf, size_t off, size_t cap,
+                         const char *name, uint16_t type, uint16_t cls,
+                         uint32_t ttl, const unsigned char *rdata, size_t rdlen) {
+    off = dns_put_name(buf, off, cap, name);
+    if (!off) return 0;
+    off = dns_put16(buf, off, cap, type);
+    if (!off) return 0;
+    off = dns_put16(buf, off, cap, cls);
+    if (!off) return 0;
+    off = dns_put32(buf, off, cap, ttl);
+    if (!off) return 0;
+    if (rdlen > 0xffff) return 0;
+    off = dns_put16(buf, off, cap, (uint16_t)rdlen);
+    if (!off || off + rdlen > cap) return 0;
+    memcpy(buf + off, rdata, rdlen);
+    return off + rdlen;
+}
+
+static void configure_remoted(const char *iface) {
+    if (!g_hook_path || !*g_hook_path) {
+        log_msg("no remoted hook supplied; device discovery stays limited");
+        return;
+    }
+    static const char *domains[] = {
+        "com.apple.RemoteServiceDiscovery",
+        "com.apple.remoted",
+    };
+    char cmd[1024];
+    for (size_t i = 0; i < sizeof(domains) / sizeof(domains[0]); i++) {
+        snprintf(cmd, sizeof(cmd),
+                 "/usr/bin/defaults write /Library/Preferences/%s bonjour-interface-name -string '%s' >/dev/null 2>&1",
+                 domains[i], iface);
+        if (system(cmd) != 0) log_msg("warning: defaults write /Library/Preferences/%s failed", domains[i]);
+        snprintf(cmd, sizeof(cmd),
+                 "/usr/bin/defaults write %s bonjour-interface-name -string '%s' >/dev/null 2>&1",
+                 domains[i], iface);
+        if (system(cmd) != 0) log_msg("warning: defaults write %s failed", domains[i]);
+        snprintf(cmd, sizeof(cmd),
+                 "/usr/bin/defaults -currentHost write %s bonjour-interface-name -string '%s' >/dev/null 2>&1",
+                 domains[i], iface);
+        if (system(cmd) != 0) log_msg("warning: defaults currentHost write %s failed", domains[i]);
+    }
+    snprintf(cmd, sizeof(cmd),
+             "/bin/launchctl debug system/com.apple.remoted --program /usr/libexec/remoted --environment DYLD_INSERT_LIBRARIES='%s' >/dev/null 2>&1",
+             g_hook_path);
+    if (system(cmd) != 0) {
+        log_msg("warning: launchctl debug for remoted failed");
+        return;
+    }
+    snprintf(cmd, sizeof(cmd), "/bin/launchctl kickstart -k system/com.apple.remoted >/dev/null 2>&1");
+    if (system(cmd) != 0) {
+        log_msg("warning: launchctl kickstart for remoted failed");
+        return;
+    }
+    log_msg("configured remoted Bonjour peer on %s with hook %s", iface, g_hook_path);
+}
+
+static int start_mdns(void) {
+    if (g_mdns_fd >= 0) return 0;
+    int ifindex = (int)if_nametoindex(g_feth);
+    if (ifindex <= 0) {
+        log_msg("mdns: if_nametoindex(%s) failed: %s", g_feth, strerror(errno));
+        return -1;
+    }
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (s < 0) {
+        log_msg("mdns: socket failed: %s", strerror(errno));
+        return -1;
+    }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(s, SOL_SOCKET, PHONE_BRIDGE_REUSEPORT, &one, sizeof(one));
+    struct sockaddr_in6 bind6;
+    memset(&bind6, 0, sizeof(bind6));
+    bind6.sin6_family = AF_INET6;
+    bind6.sin6_addr = in6addr_any;
+    bind6.sin6_port = htons(5353);
+    if (bind(s, (struct sockaddr *)&bind6, sizeof(bind6)) != 0) {
+        log_msg("mdns: bind 5353 failed (%s); using ephemeral source port", strerror(errno));
+        bind6.sin6_port = 0;
+        if (bind(s, (struct sockaddr *)&bind6, sizeof(bind6)) != 0) {
+            log_msg("mdns: bind ephemeral failed: %s", strerror(errno));
+            close(s);
+            return -1;
+        }
+    }
+    setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_IF, &ifindex, sizeof(ifindex));
+    int hops = 255;
+    setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
+    int loop = 1;
+    setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop));
+    memset(&g_mdns_dest, 0, sizeof(g_mdns_dest));
+    g_mdns_dest.sin6_family = AF_INET6;
+    g_mdns_dest.sin6_port = htons(5353);
+    inet_pton(AF_INET6, "ff02::fb", &g_mdns_dest.sin6_addr);
+    g_mdns_dest.sin6_scope_id = (uint32_t)ifindex;
+    g_mdns_fd = s;
+    g_mdns_ifindex = ifindex;
+    log_msg("mDNS advertisement socket ready on %s (ifindex %d)", g_feth, ifindex);
+    return 0;
+}
+
+static size_t build_mdns_packet(unsigned char *buf, size_t cap) {
+    static const char *service = "_remoted_bp._tcp.local.";
+    static const char *target = "iphonepeer.local.";
+    static const char *uuid = "11111111-2222-3333-4444-555555555555";
+    char instance[128];
+    snprintf(instance, sizeof(instance), "%s.%s", uuid, service);
+    if (cap < 12) return 0;
+    memset(buf, 0, 12);
+    buf[2] = 0x84;
+    buf[3] = 0x00;
+    buf[7] = 4;
+    size_t off = 12;
+    unsigned char rdata[256];
+
+    size_t rlen = dns_put_name(rdata, 0, sizeof(rdata), instance);
+    if (!rlen) return 0;
+    off = dns_put_rr(buf, off, cap, service, 12, 0x0001, 120, rdata, rlen);
+    if (!off) return 0;
+
+    memset(rdata, 0, 6);
+    rdata[4] = (unsigned char)(58783 >> 8);
+    rdata[5] = (unsigned char)(58783 & 0xff);
+    rlen = dns_put_name(rdata, 6, sizeof(rdata), target);
+    if (!rlen) return 0;
+    off = dns_put_rr(buf, off, cap, instance, 33, 0x8001, 120, rdata, rlen);
+    if (!off) return 0;
+
+    unsigned char txt[1] = {0};
+    off = dns_put_rr(buf, off, cap, instance, 16, 0x8001, 120, txt, sizeof(txt));
+    if (!off) return 0;
+
+    off = dns_put_rr(buf, off, cap, target, 28, 0x8001, 120, g_device_v6, sizeof(g_device_v6));
+    return off;
+}
+
+static void send_mdns_advert(void) {
+    if (g_mdns_fd < 0 || !g_device_v6_set) return;
+    unsigned char pkt[512];
+    size_t n = build_mdns_packet(pkt, sizeof(pkt));
+    if (!n) return;
+    static int logged_error = 0;
+    if (sendto(g_mdns_fd, pkt, n, 0, (struct sockaddr *)&g_mdns_dest, sizeof(g_mdns_dest)) < 0) {
+        if (!logged_error) {
+            logged_error = 1;
+            log_msg("mdns: sendto failed: %s", strerror(errno));
+        }
+    }
+}
+
 static int create_bridge(const char *mac_str) {
     if (g_feth_ready) return 0;
     unsigned char mac[6];
@@ -378,10 +585,14 @@ static int create_bridge(const char *mac_str) {
     log_msg("created %s (peer %s) with MAC %s; bpf=%d attached to %s",
             g_feth, g_peer, mac_str, bpf, peer);
     write_status();
+    configure_remoted(g_feth);
+    start_mdns();
     return 0;
 }
 
 static void destroy_bridge(void) {
+    if (g_mdns_fd >= 0) { close(g_mdns_fd); g_mdns_fd = -1; }
+    g_device_v6_set = 0;
     if (g_tcp >= 0) { close(g_tcp); g_tcp = -1; }
     if (g_ndrv >= 0) { close(g_ndrv); g_ndrv = -1; }
     if (g_bpf >= 0) { close(g_bpf); g_bpf = -1; }
@@ -610,6 +821,22 @@ static void relay_loop(void) {
                     }
                     if (inlen < 4 + flen) break;
                     const unsigned char *frame = inbuf + 4;
+                    if (!g_device_v6_set && flen >= 54 &&
+                        frame[12] == 0x86 && frame[13] == 0xdd &&
+                        (frame[14] >> 4) == 6) {
+                        const unsigned char *src = frame + 14 + 8;
+                        int nonzero = 0;
+                        for (int i = 2; i < 16; i++) nonzero |= src[i];
+                        if (src[0] == 0xfe && (src[1] & 0xc0) == 0x80 && nonzero) {
+                            memcpy(g_device_v6, src, sizeof(g_device_v6));
+                            g_device_v6_set = 1;
+                            char v6s[INET6_ADDRSTRLEN];
+                            if (inet_ntop(AF_INET6, g_device_v6, v6s, sizeof(v6s))) {
+                                log_msg("learned device link-local IPv6 %s", v6s);
+                            }
+                            send_mdns_advert();
+                        }
+                    }
                     ssize_t wr = write(g_ndrv, frame, flen);
                     if (wr < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -631,6 +858,11 @@ static void relay_loop(void) {
                 }
             }
         }
+        double nowm = now_ms();
+        if (g_device_v6_set && g_mdns_fd >= 0 && nowm - g_last_mdns_advert >= 500.0) {
+            g_last_mdns_advert = nowm;
+            send_mdns_advert();
+        }
         time_t now = time(NULL);
         if (now != last_status) {
             last_status = now;
@@ -645,6 +877,7 @@ disconnected:
         g_tcp = -1;
     }
     g_connected = 0;
+    g_device_v6_set = 0;
     write_status();
     log_msg("relay disconnected");
 }
@@ -686,13 +919,14 @@ static int open_listener(const char *host, int port) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s <listen-ip> <port> <token-sha256> [status-file]\n", argv[0]);
+        fprintf(stderr, "usage: %s <listen-ip> <port> <token-sha256> [status-file] [remoted-hook]\n", argv[0]);
         return 2;
     }
     g_listen_ip = argv[1];
     g_listen_port = atoi(argv[2]);
     g_expected_hash = argv[3];
     if (argc >= 5) g_status_path = argv[4];
+    if (argc >= 6 && argv[5] && argv[5][0]) g_hook_path = argv[5];
 
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);

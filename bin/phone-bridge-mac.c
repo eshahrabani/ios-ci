@@ -315,25 +315,6 @@ static int create_bridge(const char *mac_str) {
     }
     usleep(100);
 
-    int ndrv = socket(AF_NDRV, SOCK_RAW, 0);
-    if (ndrv < 0 || bind_ndrv(ndrv, peer) < 0) {
-        log_msg("NDRV socket setup failed: %s", strerror(errno));
-        if (ndrv >= 0) close(ndrv);
-        destroy_feth(g_mgmt, primary);
-        destroy_feth(g_mgmt, peer);
-        return -1;
-    }
-    int bpf = open_bpf();
-    if (bpf < 0 || configure_bpf(bpf, peer) < 0) {
-        log_msg("BPF setup failed: %s", strerror(errno));
-        if (bpf >= 0) close(bpf);
-        close(ndrv);
-        destroy_feth(g_mgmt, primary);
-        destroy_feth(g_mgmt, peer);
-        return -1;
-    }
-    set_nonblocking(bpf);
-
     if (set_if_mac(g_mgmt, primary, mac) < 0) {
         log_msg("warning: could not set feth MAC: %s", strerror(errno));
     }
@@ -371,6 +352,25 @@ static int create_bridge(const char *mac_str) {
         }
         usleep(20000);
     }
+
+    int ndrv = socket(AF_NDRV, SOCK_RAW, 0);
+    if (ndrv < 0 || bind_ndrv(ndrv, peer) < 0) {
+        log_msg("NDRV socket setup failed: %s", strerror(errno));
+        if (ndrv >= 0) close(ndrv);
+        destroy_feth(g_mgmt, primary);
+        destroy_feth(g_mgmt, peer);
+        return -1;
+    }
+    int bpf = open_bpf();
+    if (bpf < 0 || configure_bpf(bpf, peer) < 0) {
+        log_msg("BPF setup failed: %s", strerror(errno));
+        if (bpf >= 0) close(bpf);
+        close(ndrv);
+        destroy_feth(g_mgmt, primary);
+        destroy_feth(g_mgmt, peer);
+        return -1;
+    }
+    set_nonblocking(bpf);
 
     g_ndrv = ndrv;
     g_bpf = bpf;

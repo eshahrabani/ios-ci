@@ -838,7 +838,9 @@ def watch():
     """Notice new frames, keep the cache warm, and track the capture rate."""
     last = None
     while True:
-        time.sleep(0.004)
+        # 8 ms is enough to notice a 30 fps frame without 250 wakeups/s on a
+        # 3-vCPU guest that is already running a build.
+        time.sleep(0.008)
         try:
             stamp = os.stat(FRAME).st_mtime
         except OSError:
@@ -1020,7 +1022,7 @@ function log(message) { hud.textContent = message; }
 // TCP keeps the order, so a keystroke costs one one-way trip instead of a full
 // request/response round trip per character.
 let ws = null, decoding = false, haveFull = false, shownAt = [];
-let lastSeq = 0, fullAskedAt = 0;
+let lastSeq = 0, fullAskedAt = 0, pendingFull = null;
 // A crop only composes onto the frame before it. When one is missed - the page was
 // still decoding, the server coalesced two frames, the decode failed - painting the
 // next crop would leave the missed change on screen forever, which looks like streaks
@@ -1029,6 +1031,7 @@ let lastSeq = 0, fullAskedAt = 0;
 function needFull(urgent) {
   const unresolved = !haveFull;
   haveFull = false;
+  if (pendingFull) return;               // a full frame is already queued to decode
   const now = performance.now();
   // Ask whenever a good frame turns into a gap. While the gap stays unresolved, back
   // off - unless a frame was dropped mid-decode, which may have been the full frame
@@ -1038,6 +1041,7 @@ function needFull(urgent) {
   send({t: 'full'});
 }
 let streamWidth = 0, tuningAt = 0, stepDirection = 0, stepAt = 0;
+let tuneSlow = 0, tuneFast = 0;
 let arrivalAt = [], displayWidth = 0;
 // A slow client paints far below the rate frames arrive, and every frame costs pixels
 // twice over: once to decode and once to fill the canvas. Compare what arrived with
@@ -1046,69 +1050,112 @@ let arrivalAt = [], displayWidth = 0;
 // display's own width instead of stopping at an arbitrary cap.
 function tune() {
   const now = performance.now();
-  arrivalAt = arrivalAt.filter(t => now - t <= 2000);
-  if (now - tuningAt < 6000 || !streamWidth || arrivalAt.length < 8) return;
-  const arrived = arrivalAt.length / 2;
-  const shown = shownAt.filter(t => now - t <= 2000).length / 2;
+  arrivalAt = arrivalAt.filter(t => now - t <= 4000);
+  if (now - tuningAt < 10000 || !streamWidth || arrivalAt.length < 12) return;
+  const arrived = arrivalAt.length / 4;
+  const shown = shownAt.filter(t => now - t <= 4000).length / 4;
   const cap = Math.max(560, Math.min(displayWidth || 960, 1440));
   let next = streamWidth;
-  if (shown < arrived * 0.6) next = Math.max(560, Math.round(streamWidth * 0.8 / 40) * 40);
-  else if (streamWidth < cap) next = Math.min(cap, Math.round(streamWidth * 1.15 / 40) * 40);
+  const slow = shown < arrived * 0.55;
+  const fast = shown >= arrived * 0.9;
+  tuneSlow = slow ? tuneSlow + 1 : 0;
+  tuneFast = fast ? tuneFast + 1 : 0;
+  if (tuneSlow >= 2) {
+    next = Math.max(560, Math.round(streamWidth * 0.8 / 40) * 40);
+  } else if (tuneFast >= 4 && streamWidth < cap) {
+    next = Math.min(cap, Math.round(streamWidth * 1.15 / 40) * 40);
+  } else {
+    return;
+  }
   if (next === streamWidth) return;
-  // The restart itself starves the next window, so never reverse a step within 20 s.
+  // A size change forces one full frame; never reverse direction within 30 s.
   const up = next > streamWidth;
-  if (stepDirection !== 0 && (up !== (stepDirection > 0)) && now - stepAt < 20000) return;
+  if (stepDirection !== 0 && (up !== (stepDirection > 0)) && now - stepAt < 30000) return;
   tuningAt = now;
   stepDirection = up ? 1 : -1;
   stepAt = now;
+  tuneSlow = 0;
+  tuneFast = 0;
   streamWidth = next;
   fetch('/config?width=' + next + '&t=' + encodeURIComponent(token));
 }
 setInterval(tune, 3000);
+// A frame that arrives while another is decoding used to be dropped, including the
+// full frame the server had just produced. Keep the newest full; crops can be
+// dropped because the next sequence gap asks for another full.
+function frameKind(bytes) {
+  return bytes.length > 6 && bytes[0] === 0x52 && bytes[5] === 0x46; // "RECT F"
+}
+async function drawFrame(bytes) {
+  let end = 0;
+  while (end < bytes.length && bytes[end] !== 10) end++;
+  const fields = new TextDecoder().decode(bytes.subarray(0, end)).split(' ');
+  if (fields[0] !== 'RECT' || fields.length !== 7) return;
+  const full = fields[1] === 'F';
+  const x = +fields[2], y = +fields[3], w = +fields[4], h = +fields[5];
+  const seq = +fields[6];
+  if (w <= 0 || h <= 0 || !seq) return;
+  if (!full && (!haveFull || seq !== lastSeq + 1)) {
+    needFull();
+    return;
+  }
+  const bmp = await createImageBitmap(new Blob([bytes.subarray(end + 1)]));
+  try {
+    if (full) {
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+        fit();
+      }
+      ctx.drawImage(bmp, 0, 0);
+    } else {
+      ctx.drawImage(bmp, x, y);
+    }
+    // Commit only after the pixels are on the canvas. A throw above leaves the old
+    // base intact, so the next crop cannot streak over a half-painted frame.
+    if (full) {
+      haveFull = true;
+      streamWidth = w;
+    }
+    lastSeq = seq;
+    const now = performance.now();
+    shownAt.push(now);
+    while (shownAt.length && now - shownAt[0] > 4000) shownAt.shift();
+  } finally {
+    bmp.close();
+  }
+}
+function pump(bytes) {
+  if (decoding) {
+    if (frameKind(bytes)) pendingFull = bytes;
+    else if (!pendingFull) needFull(true);
+    return;
+  }
+  decoding = true;
+  drawFrame(bytes).catch(() => needFull(true)).finally(() => {
+    decoding = false;
+    if (pendingFull) {
+      const next = pendingFull;
+      pendingFull = null;
+      pump(next);
+    }
+  });
+}
 function connect() {
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+  // A new socket starts from the server's cached full frame; sequence numbers from
+  // the old socket must not leak into the new stream.
+  haveFull = false;
+  lastSeq = 0;
+  pendingFull = null;
+  fullAskedAt = 0;
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
   ws = new WebSocket(scheme + '://' + location.host + '/ws?t=' + encodeURIComponent(token));
-  ws.binaryType = 'blob';
-  ws.onmessage = async event => {
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = event => {
     if (typeof event.data === 'string') return;
     arrivalAt.push(performance.now());
-    if (decoding) { needFull(true); return; }   // lost mid-decode: maybe the full
-    decoding = true;
-    try {
-      const bytes = new Uint8Array(await event.data.arrayBuffer());
-      let end = 0;
-      while (end < bytes.length && bytes[end] !== 10) end++;
-      const fields = new TextDecoder().decode(bytes.subarray(0, end)).split(' ');
-      if (fields[0] !== 'RECT' || fields.length !== 7) return;
-      const full = fields[1] === 'F';
-      const x = +fields[2], y = +fields[3], w = +fields[4], h = +fields[5];
-      const seq = +fields[6];
-      if (w <= 0 || h <= 0 || !seq) return;
-      if (full) {
-        haveFull = true;
-        lastSeq = seq;
-        streamWidth = w;
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w;
-          canvas.height = h;
-          fit();
-        }
-      } else if (!haveFull || seq !== lastSeq + 1) {
-        needFull();
-        return;                        // a crop without its predecessor would streak
-      }
-      const bmp = await createImageBitmap(new Blob([bytes.subarray(end + 1)]));
-      ctx.drawImage(bmp, x, y);
-      lastSeq = seq;
-      bmp.close();
-      const now = performance.now();
-      shownAt.push(now);
-      while (shownAt.length && now - shownAt[0] > 2000) shownAt.shift();
-    } catch (err) {
-    } finally {
-      decoding = false;
-    }
+    pump(new Uint8Array(event.data));
   };
   ws.onclose = () => { ws = null; log('stream lost; reconnecting'); setTimeout(connect, 1000); };
   ws.onerror = () => { try { ws.close(); } catch (err) {} };
@@ -1440,6 +1487,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            "age": round(now - stamp, 1) if stamp and data else None,
                            "ms": stat.get("ms"), "delivered": stat.get("delivered"),
                            "encoded": stat.get("encoded"), "skipped": stat.get("skipped"),
+                           "skip_idle": stat.get("skip_idle"),
+                           "skip_rate": stat.get("skip_rate"),
+                           "skip_unchanged": stat.get("skip_unchanged"),
+                           "skip_encode": stat.get("skip_encode"),
+                           "skip_write": stat.get("skip_write"),
                            "dw": stat.get("dw"), "dh": stat.get("dh"),
                            "tools": tools, "phone": phone_facts()}
             return self.send(json.dumps(payload), kind="application/json")
@@ -1643,6 +1695,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def main():
+    # The workflow starts this as root via `launchctl asuser`; keep the transport
+    # thread ahead of the build. Non-root runs (tests) simply keep their nice value.
+    try:
+        os.nice(-20)
+    except OSError:
+        pass
     threading.Thread(target=watch, daemon=True).start()
     threading.Thread(target=input_worker, daemon=True).start()
     http.server.ThreadingHTTPServer.allow_reuse_address = True

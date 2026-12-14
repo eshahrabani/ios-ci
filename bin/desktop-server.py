@@ -359,8 +359,8 @@ def phone_facts():
     if not isinstance(data, dict):
         return {"listening": False, "connected": False}
     out = {}
-    for key in ("listening", "port", "connected", "interface", "udid", "name",
-                "model", "client", "rx_frames", "tx_frames", "updated"):
+    for key in ("listening", "port", "connected", "interface", "ipv6", "udid",
+                "name", "model", "client", "rx_frames", "tx_frames", "updated"):
         value = data.get(key)
         if isinstance(value, bool):
             out[key] = value

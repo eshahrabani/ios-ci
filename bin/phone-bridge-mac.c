@@ -15,6 +15,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <net/bpf.h>
 #include <net/if.h>
 #include <net/ndrv.h>
@@ -34,6 +35,7 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -70,6 +72,7 @@ static volatile sig_atomic_t stop_requested = 0;
 static int g_mgmt = -1;
 static char g_feth[IFNAMSIZ] = "";
 static char g_peer[IFNAMSIZ] = "";
+static char g_ipv6[256] = "";
 static int g_feth_ready = 0;
 static int g_listen = -1;
 static int g_tcp = -1;
@@ -107,18 +110,37 @@ static void log_msg(const char *fmt, ...) {
     fflush(stderr);
 }
 
+static void collect_ipv6(const char *ifname, char *out, size_t outsz) {
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) != 0) return;
+    for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || !ifa->ifa_name) continue;
+        if (strcmp(ifa->ifa_name, ifname) != 0) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET6) continue;
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ifa->ifa_addr;
+        char buf[INET6_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) continue;
+        if (out[0]) strncat(out, ",", outsz - strlen(out) - 1);
+        strncat(out, buf, outsz - strlen(out) - 1);
+    }
+    freeifaddrs(ifas);
+}
+
 static void write_status(void) {
     if (!g_status_path || !*g_status_path) return;
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s.tmp", g_status_path);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
+    if (g_feth[0]) collect_ipv6(g_feth, g_ipv6, sizeof(g_ipv6));
     fprintf(f,
             "{\"listening\":true,\"port\":%d,\"connected\":%s,"
-            "\"interface\":\"%s\",\"udid\":\"%s\",\"name\":\"%s\","
-            "\"model\":\"%s\",\"client\":\"%s\",\"rx_frames\":%llu,"
-            "\"tx_frames\":%llu,\"updated\":%ld}\n",
-            g_listen_port, g_connected ? "true" : "false", g_feth,
+            "\"interface\":\"%s\",\"ipv6\":\"%s\",\"udid\":\"%s\","
+            "\"name\":\"%s\",\"model\":\"%s\",\"client\":\"%s\","
+            "\"rx_frames\":%llu,\"tx_frames\":%llu,\"updated\":%ld}\n",
+            g_listen_port, g_connected ? "true" : "false", g_feth, g_ipv6,
             g_udid, g_name, g_model, g_client, g_rx_frames, g_tx_frames,
             (long)time(NULL));
     fclose(f);
@@ -252,6 +274,21 @@ static int bind_ndrv(int fd, const char *ifname) {
     return 0;
 }
 
+static int run_ifconfig_inet6(const char *iface, const char *addr) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        execl("/sbin/ifconfig", "ifconfig", iface, "inet6", addr, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+    return -1;
+}
+
 static int create_bridge(const char *mac_str) {
     if (g_feth_ready) return 0;
     unsigned char mac[6];
@@ -320,10 +357,36 @@ static int create_bridge(const char *mac_str) {
     }
     strncpy(g_peer, peer, IFNAMSIZ - 1);
     strncpy(g_feth, primary, IFNAMSIZ - 1);
+
+    /* feth has no DHCP/ND server on the peer side, so give it the EUI-64
+     * link-local address derived from the iPhone's NCM host MAC.  macOS then
+     * runs DAD, sends MLD/ND and lets mDNSResponder discover _remoted._tcp. */
+    unsigned char v6[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0};
+    v6[8] = mac[0] ^ 0x02;
+    v6[9] = mac[1];
+    v6[10] = mac[2];
+    v6[11] = 0xff;
+    v6[12] = 0xfe;
+    v6[13] = mac[3];
+    v6[14] = mac[4];
+    v6[15] = mac[5];
+    char ll[INET6_ADDRSTRLEN];
+    if (inet_ntop(AF_INET6, v6, ll, sizeof(ll))) {
+        char spec[INET6_ADDRSTRLEN + 8];
+        snprintf(spec, sizeof(spec), "%s/64", ll);
+        if (run_ifconfig_inet6(primary, spec) != 0) {
+            log_msg("warning: could not assign %s to %s", spec, primary);
+        } else {
+            log_msg("assigned %s to %s", spec, primary);
+        }
+        usleep(20000);
+    }
+
     g_ndrv = ndrv;
     g_bpf = bpf;
     g_feth_ready = 1;
     log_msg("created %s (peer %s) with MAC %s", g_feth, g_peer, mac_str);
+    write_status();
     return 0;
 }
 

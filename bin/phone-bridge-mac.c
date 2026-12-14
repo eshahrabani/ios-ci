@@ -563,11 +563,13 @@ static void relay_loop(void) {
                     log_msg("BPF read returned %zd bytes", n);
                 }
                 size_t off = 0;
-                while (off + sizeof(struct bpf_hdr) <= (size_t)n) {
+                while (off + 18 <= (size_t)n) {
                     struct bpf_hdr *bh = (struct bpf_hdr *)(bbuf + off);
                     size_t hdrlen = bh->bh_hdrlen;
                     size_t caplen = bh->bh_caplen;
-                    if (hdrlen < sizeof(struct bpf_hdr) || off + hdrlen + caplen > (size_t)n) break;
+                    /* sizeof(struct bpf_hdr) is 20 on LP64, but the kernel
+                     * fills an 18-byte header (timeval32 + two u32 + u16). */
+                    if (hdrlen < 18 || off + hdrlen + caplen > (size_t)n) break;
                     const unsigned char *frame = bbuf + off + hdrlen;
                     if (caplen >= 14 && caplen <= MAX_FRAME) {
                         if (send_frame(g_tcp, frame, caplen) < 0) {

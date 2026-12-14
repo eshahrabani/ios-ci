@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -230,22 +231,11 @@ static int configure_bpf(int fd, const char *ifname) {
     strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
     if (ioctl(fd, BIOCSETIF, &ifr) < 0) return -1;
     if (ioctl(fd, BIOCSHDRCMPLT, &one) < 0) return -1;
-    if (ioctl(fd, BIOCPROMISC, NULL) < 0) return -1;
+    if (ioctl(fd, BIOCPROMISC, &one) < 0) return -1;
     struct timeval tv;
     tv.tv_sec = 0;
     tv.tv_usec = 100000;
     if (ioctl(fd, BIOCSRTIMEOUT, &tv) < 0) return -1;
-
-    /* Accept every frame; BIOCSSEESENT=0 limits us to host-originated frames. */
-    struct bpf_insn insns[1];
-    insns[0].code = BPF_RET | BPF_K;
-    insns[0].jt = 0;
-    insns[0].jf = 0;
-    insns[0].k = 0xffffffffu;
-    struct bpf_program prog;
-    prog.bf_len = 1;
-    prog.bf_insns = insns;
-    if (ioctl(fd, BIOCSETF, &prog) < 0) return -1;
     return 0;
 }
 
@@ -537,15 +527,21 @@ static void relay_loop(void) {
     time_t last_status = 0;
 
     while (!stop_requested && g_tcp >= 0) {
-        struct pollfd pfds[2];
-        pfds[0].fd = g_bpf;
-        pfds[0].events = POLLIN;
-        pfds[1].fd = g_tcp;
-        pfds[1].events = POLLIN;
-        int pr = poll(pfds, 2, 200);
-        if (pr < 0 && errno != EINTR) break;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(g_bpf, &rfds);
+        FD_SET(g_tcp, &rfds);
+        int maxfd = g_bpf > g_tcp ? g_bpf : g_tcp;
+        struct timeval wait_tv;
+        wait_tv.tv_sec = 0;
+        wait_tv.tv_usec = 200000;
+        int pr = select(maxfd + 1, &rfds, NULL, NULL, &wait_tv);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
 
-        if (pfds[0].revents & POLLIN) {
+        if (FD_ISSET(g_bpf, &rfds)) {
             for (;;) {
                 ssize_t n = read(g_bpf, bbuf, sizeof(bbuf));
                 if (n < 0) {
@@ -575,7 +571,7 @@ static void relay_loop(void) {
             }
         }
 
-        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+        if (FD_ISSET(g_tcp, &rfds)) {
             for (;;) {
                 ssize_t n = recv(g_tcp, inbuf + inlen, 65536 - inlen, 0);
                 if (n < 0) {

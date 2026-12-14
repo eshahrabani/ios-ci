@@ -13,6 +13,7 @@ Protocol: auth line, hello line, then length-prefixed Ethernet frames.
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import fcntl
 import json
@@ -395,6 +396,7 @@ class AcquiredDevice:
         self.product = product or "iPhone"
         self.name = self.product
         self.host_mac = host_mac
+        self.v6 = ""
         self._closed = False
 
     def close(self) -> None:
@@ -609,6 +611,22 @@ class PhoneBridge:
             data.extend(chunk)
         raise ConnectionError("handshake line too long")
 
+    def pair_record_line(self, device) -> str:
+        candidates = [
+            f"/var/lib/lockdown/{device.udid}.plist",
+            f"/var/lib/lockdown/{device.serial}.plist",
+            f"/var/lib/lockdown/{device.udid.replace('-', '')}.plist",
+        ]
+        for path in candidates:
+            try:
+                with open(path, "rb") as handle:
+                    raw = handle.read(65536 + 1)
+            except OSError:
+                continue
+            if 0 < len(raw) <= 65536:
+                return "pair\t" + base64.b64encode(raw).decode("ascii")
+        return "pair\t"
+
     def connect_relay(self):
         while not self.stop.is_set() and not self.usb_dead.is_set():
             try:
@@ -624,8 +642,10 @@ class PhoneBridge:
                 device = self.device
                 hello = "\t".join([
                     "hello", device.host_mac, device.udid, device.name, device.product,
+                    device.v6,
                 ])
                 sock.sendall((hello + "\n").encode("utf-8"))
+                sock.sendall((self.pair_record_line(device) + "\n").encode("ascii"))
                 ready = self.read_line(sock)
                 if ready.strip() != "READY":
                     raise ConnectionError(f"relay did not become ready: {ready.strip()}")
@@ -678,6 +698,13 @@ class PhoneBridge:
             if got == 0:
                 continue
             for frame in decoder.feed(data):
+                if len(frame) >= 54 and frame[12:14] == b"\x86\xdd" and (frame[14] >> 4) == 6:
+                    src = frame[22:38]
+                    if src[0] == 0xFE and (src[1] & 0xC0) == 0x80 and any(src[2:]):
+                        v6 = socket.inet_ntop(socket.AF_INET6, src)
+                        if v6 != device.v6:
+                            device.v6 = v6
+                            self.log(f"learned iPhone IPv6 {v6}")
                 sock = sock_box[0]
                 if sock is not None and self.send_frame(sock, frame):
                     self.rx_frames += 1

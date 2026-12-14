@@ -24,14 +24,41 @@ CONSOLE_UID=$(id -u "$CONSOLE_USER" 2>/dev/null || echo 501)
 log "console user: ${CONSOLE_USER} (${CONSOLE_UID})"
 
 # 1. Xcode selection ---------------------------------------------------------
-SELECTED=$(xcode-select -p 2>/dev/null || true)
-if [[ "$SELECTED" != /Applications/Xcode*.app/Contents/Developer* ]]; then
-  NEWEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
-  [[ -n "$NEWEST" ]] || fail "no Xcode installation found in /Applications"
-  log "selecting $NEWEST"
-  sudo -n xcode-select -s "$NEWEST/Contents/Developer" \
-    || fail "could not select $NEWEST"
+# macOS images ship an older default Xcode.app beside versioned Xcode_*.app
+# installations. Pick the newest stable one so current iOS devices work.
+NEWEST=""
+NEWEST_VERSION=""
+for APP in /Applications/Xcode*.app; do
+  [[ -d "$APP" ]] || continue
+  case "$APP" in
+    *-beta.app) continue ;;
+  esac
+  VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' \
+    "$APP/Contents/Info.plist" 2>/dev/null || true)
+  [[ -n "$VERSION" ]] || VERSION=0
+  if [[ -z "$NEWEST" ]]; then
+    NEWEST=$APP
+    NEWEST_VERSION=$VERSION
+    continue
+  fi
+  HIGHEST=$(printf '%s\n%s\n' "$NEWEST_VERSION" "$VERSION" \
+    | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+  if [[ "$HIGHEST" == "$VERSION" && "$VERSION" != "$NEWEST_VERSION" ]]; then
+    NEWEST=$APP
+    NEWEST_VERSION=$VERSION
+  fi
+done
+if [[ -z "$NEWEST" ]]; then
+  for APP in /Applications/Xcode*.app; do
+    [[ -d "$APP" ]] || continue
+    NEWEST=$APP
+    break
+  done
 fi
+[[ -n "$NEWEST" ]] || fail "no Xcode installation found in /Applications"
+log "selecting $NEWEST"
+sudo -n xcode-select -s "$NEWEST/Contents/Developer" \
+  || fail "could not select $NEWEST"
 
 sudo -n xcodebuild -license accept >/dev/null 2>&1 || true
 sudo -n xcodebuild -runFirstLaunch >/dev/null 2>&1 || true

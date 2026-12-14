@@ -43,7 +43,7 @@ jobs:
   macos-desktop:
     name: macos-desktop
     # macos-26 is the arm64 image; macos-26-intel is the x64 image.
-    runs-on: ${{ inputs.runner_arch == 'x64' && 'macos-26-intel' || 'macos-15' }}
+    runs-on: ${{ inputs.runner_arch == 'x64' && 'macos-26-intel' || 'macos-26' }}
     # GitHub caps hosted jobs at 360 minutes; the hold is at most 300 plus setup.
     timeout-minutes: 360
     env:
@@ -252,7 +252,7 @@ jobs:
               -o "$RUNNER_TEMP/phone-bridge-remoted-hook.c"; then
             HOOK_ARCH=x86_64
             if [[ "$(uname -m)" == "arm64" ]]; then HOOK_ARCH=arm64e; fi
-            if xcrun clang -arch "$HOOK_ARCH" -dynamiclib -o "$PHONE_REMOTED_HOOK" \
+            if xcrun clang -arch "$HOOK_ARCH" -dynamiclib -lobjc -o "$PHONE_REMOTED_HOOK" \
                 "$RUNNER_TEMP/phone-bridge-remoted-hook.c" > "$LOGS/phone-hook-build.log" 2>&1 \
                 && codesign -s - -f "$PHONE_REMOTED_HOOK" >> "$LOGS/phone-hook-build.log" 2>&1 \
                 && chmod 0755 "$PHONE_REMOTED_HOOK"; then

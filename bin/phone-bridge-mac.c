@@ -13,7 +13,9 @@
 
 #include <arpa/inet.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <ctype.h>
 #include <errno.h>
+#include <grp.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/bpf.h>
@@ -24,6 +26,7 @@
 #include <netinet/tcp.h>
 #include <stdarg.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -440,7 +443,10 @@ static int start_mdns(void) {
 static size_t build_mdns_packet(unsigned char *buf, size_t cap) {
     static const char *service = "_remoted_bp._tcp.local.";
     static const char *target = "iphonepeer.local.";
-    static const char *uuid = "11111111-2222-3333-4444-555555555555";
+    /* remoted's Bonjour peer policy lets the larger UUID initiate the
+     * connection.  Use the smallest non-zero UUID so the Mac always dials the
+     * phone's RSD endpoint instead of waiting for the phone to dial it. */
+    static const char *uuid = "00000000-0000-0000-0000-000000000001";
     char instance[128];
     snprintf(instance, sizeof(instance), "%s.%s", uuid, service);
     if (cap < 12) return 0;
@@ -680,6 +686,79 @@ static void sanitize_field(char *dst, size_t dstsz, const char *src) {
     dst[j] = '\0';
 }
 
+static int base64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static unsigned char *decode_base64(const char *in, size_t *outlen) {
+    size_t inlen = strlen(in);
+    unsigned char *out = malloc(inlen / 4 * 3 + 4);
+    if (!out) return NULL;
+    size_t o = 0;
+    uint32_t val = 0;
+    int valb = -8;
+    for (size_t i = 0; i < inlen; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '=') break;
+        int d = base64_val(c);
+        if (d < 0) continue;
+        val = (val << 6) | d;
+        valb += 6;
+        if (valb >= 0) {
+            out[o++] = (unsigned char)((val >> valb) & 0xff);
+            valb -= 8;
+        }
+    }
+    *outlen = o;
+    return out;
+}
+
+static void write_pair_record(const char *udid, const unsigned char *data, size_t len) {
+    if (!udid || !*udid || !data || len < 128 || len > 65536) return;
+    for (const char *p = udid; *p; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_') return;
+    }
+    char path[512];
+    char tmp[544];
+    snprintf(path, sizeof(path), "/private/var/db/lockdown/%s.plist", udid);
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        log_msg("warning: cannot write %s: %s", tmp, strerror(errno));
+        return;
+    }
+    const unsigned char *p = data;
+    size_t left = len;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            close(fd);
+            unlink(tmp);
+            log_msg("warning: writing %s failed: %s", tmp, strerror(errno));
+            return;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    close(fd);
+    chmod(tmp, 0644);
+    struct passwd *pw = getpwnam("_usbmuxd");
+    struct group *gr = getgrnam("_usbmuxd");
+    if (pw && gr) chown(tmp, pw->pw_uid, gr->gr_gid);
+    if (rename(tmp, path) != 0) {
+        log_msg("warning: cannot replace %s: %s", path, strerror(errno));
+        unlink(tmp);
+        return;
+    }
+    log_msg("installed lockdown pairing record for %s (%zu bytes)", udid, len);
+}
+
 static int handle_client(int fd) {
     char line[1024];
     char tok[256] = "";
@@ -696,13 +775,14 @@ static int handle_client(int fd) {
     if (send_all(fd, "OK\n", 3) < 0) return -1;
 
     if (read_line(fd, line, sizeof(line), 5000) < 0) return -1;
-    char mac[64] = "", udid[128] = "", name[256] = "", model[128] = "";
+    char mac[64] = "", udid[128] = "", name[256] = "", model[128] = "", v6str[INET6_ADDRSTRLEN] = "";
     char *save = NULL;
     char *p0 = strtok_r(line, "\t", &save);
     char *p1 = strtok_r(NULL, "\t", &save);
     char *p2 = strtok_r(NULL, "\t", &save);
     char *p3 = strtok_r(NULL, "\t", &save);
     char *p4 = strtok_r(NULL, "\t", &save);
+    char *p5 = strtok_r(NULL, "\t", &save);
     if (!p0 || !p1 || !p2 || !p3 || strcmp(p0, "hello") != 0) {
         log_msg("rejecting malformed hello line");
         return -1;
@@ -711,10 +791,41 @@ static int handle_client(int fd) {
     strncpy(udid, p2, sizeof(udid) - 1);
     strncpy(name, p3, sizeof(name) - 1);
     strncpy(model, p4 ? p4 : "iPhone", sizeof(model) - 1);
-    if (create_bridge(mac) < 0) return -1;
+    if (p5) strncpy(v6str, p5, sizeof(v6str) - 1);
     sanitize_field(g_udid, sizeof(g_udid), udid);
     sanitize_field(g_name, sizeof(g_name), name);
     sanitize_field(g_model, sizeof(g_model), model);
+    char *pairline = malloc(131072);
+    if (!pairline) return -1;
+    if (read_line(fd, pairline, 131072, 5000) < 0) {
+        free(pairline);
+        return -1;
+    }
+    if (strncmp(pairline, "pair\t", 5) == 0 && pairline[5]) {
+        size_t rawlen = 0;
+        unsigned char *raw = decode_base64(pairline + 5, &rawlen);
+        if (raw) {
+            write_pair_record(g_udid, raw, rawlen);
+            free(raw);
+        }
+    }
+    free(pairline);
+    unsigned char announced_v6[16];
+    int announced_v6_ok = 0;
+    if (v6str[0] && inet_pton(AF_INET6, v6str, announced_v6) == 1 &&
+        announced_v6[0] == 0xfe && (announced_v6[1] & 0xc0) == 0x80 &&
+        (announced_v6[2] || announced_v6[3] || announced_v6[4] || announced_v6[5] ||
+         announced_v6[6] || announced_v6[7] || announced_v6[8] || announced_v6[9] ||
+         announced_v6[10] || announced_v6[11] || announced_v6[12] || announced_v6[13] ||
+         announced_v6[14] || announced_v6[15])) {
+        announced_v6_ok = 1;
+    }
+    if (create_bridge(mac) < 0) return -1;
+    if (announced_v6_ok) {
+        memcpy(g_device_v6, announced_v6, sizeof(g_device_v6));
+        g_device_v6_set = 1;
+        log_msg("using device link-local IPv6 %s", v6str);
+    }
     struct sockaddr_in peer;
     socklen_t peerlen = sizeof(peer);
     if (getpeername(fd, (struct sockaddr *)&peer, &peerlen) == 0) {
@@ -821,13 +932,14 @@ static void relay_loop(void) {
                     }
                     if (inlen < 4 + flen) break;
                     const unsigned char *frame = inbuf + 4;
-                    if (!g_device_v6_set && flen >= 54 &&
-                        frame[12] == 0x86 && frame[13] == 0xdd &&
+                    if (flen >= 54 && frame[12] == 0x86 && frame[13] == 0xdd &&
                         (frame[14] >> 4) == 6) {
                         const unsigned char *src = frame + 14 + 8;
                         int nonzero = 0;
                         for (int i = 2; i < 16; i++) nonzero |= src[i];
-                        if (src[0] == 0xfe && (src[1] & 0xc0) == 0x80 && nonzero) {
+                        if (src[0] == 0xfe && (src[1] & 0xc0) == 0x80 && nonzero &&
+                            (!g_device_v6_set ||
+                             memcmp(g_device_v6, src, sizeof(g_device_v6)) != 0)) {
                             memcpy(g_device_v6, src, sizeof(g_device_v6));
                             g_device_v6_set = 1;
                             char v6s[INET6_ADDRSTRLEN];

@@ -1405,7 +1405,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
         if url.path == "/phone":
             force = query.get("refresh", ["0"])[0] == "1"
-            payload = {"bridge": phone_facts(), "devices": devicectl_facts(force=force)}
+            log_tail = ""
+            try:
+                with open("/tmp/ios-ci-phone-bridge.log", "r", encoding="utf-8",
+                          errors="replace") as handle:
+                    log_tail = handle.read()[-4000:]
+            except OSError:
+                pass
+            payload = {"bridge": phone_facts(), "devices": devicectl_facts(force=force),
+                       "log": log_tail}
             return self.send(json.dumps(payload), kind="application/json")
         if url.path == "/stats":
             now = time.time()

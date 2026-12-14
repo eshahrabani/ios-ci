@@ -318,8 +318,8 @@ jobs:
           # Raw Ethernet frames for a USB iPhone attached to the tester's host are
           # relayed here and exposed to macOS as a feth NIC, so Xcode sees a normal
           # local device. Optional: no iPhone is fine.
-          rm -f /tmp/ios-ci-phone-bridge.json
-          PHONE_BRIDGE_LOG="$LOGS/phone-bridge.log"
+          rm -f /tmp/ios-ci-phone-bridge.json /tmp/ios-ci-phone-bridge.log
+          PHONE_BRIDGE_LOG="/tmp/ios-ci-phone-bridge.log"
           if [[ -x "$PHONE_BRIDGE" ]]; then
             sudo nohup "$PHONE_BRIDGE" "$HOST" 6081 "$SESSION_TOKEN_HASH" \
               /tmp/ios-ci-phone-bridge.json < /dev/null > "$PHONE_BRIDGE_LOG" 2>&1 &

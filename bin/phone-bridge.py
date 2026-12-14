@@ -420,14 +420,19 @@ class PhoneBridge:
         self.tx_seq = 0
         self.rx_frames = 0
         self.tx_frames = 0
+        self.last_status = 0.0
         self.device = None
 
     def log(self, message: str) -> None:
         print(f"[phone-bridge] {message}", file=sys.stderr, flush=True)
 
     def set_status(self, state: str, message: str = "", force: bool = True) -> None:
-        device = self.device
         with self.status_lock:
+            now = time.monotonic()
+            if not force and now - self.last_status < 0.25:
+                return
+            self.last_status = now
+            device = self.device
             write_status(
                 self.status_file,
                 state=state,

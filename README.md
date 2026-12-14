@@ -12,6 +12,16 @@ iPhone simulator, Node.js, Yarn 4 and Git. Your Git name, email and Git credenti
 installed too, so a private clone works immediately. The simulator is set up but left
 shut down; launch it when you need it.
 
+An iPhone plugged into the local machine over USB is bridged into the VM too, so Xcode
+can build, install, run and debug on the real phone instead of the simulator. The host
+side needs no root: `bin/phone-bridge.py` puts the phone into its CDC-NCM mode, claims the
+private RemoteXPC interface through libusb and relays raw Ethernet frames over the
+tailnet. Inside the VM, `bin/phone-bridge-mac.c` exposes those frames as a `feth` network
+interface; macOS `remoted`/CoreDevice discovers the phone exactly as if it were plugged
+into the Mac. On the phone, unlock it and tap **Trust** when Xcode first asks; enable
+**Developer Mode** under Settings → Privacy & Security if you have not already. Choose
+your signing team in Xcode as usual.
+
 ## Requirements
 
 - Node.js 22.12 or newer (for the app).
@@ -60,6 +70,11 @@ repository; `IOS_CI_REF` dispatches a branch instead of `main`.
   is saved in the settings file and dispatched as `runner_arch`.
 * An iPhone simulator is created for the newest iOS runtime but is not booted. Launch it
   in the VM with Simulator.app or `xcrun simctl boot <udid>` when you want it.
+* A USB-connected iPhone is detected automatically when the desktop is ready. The phone
+  can be plugged in before or during the session; unplugging it removes its Xcode run
+  destination, and plugging it back in restores the bridge. The app's **iPhone** chip
+  turns green once the VM is holding the phone link. The Mac-side bridge runs on TCP
+  6081 over the tailnet and requires the session token; it accepts one host at a time.
 * The duration is 15, 30, 60 or 120 minutes, or 1–300 custom. The clock starts when the
   desktop is ready, not at dispatch.
 * The app polls `gh` and the runner's `/stats`, and turns green only when frames, input,
@@ -95,6 +110,7 @@ bash -n bin/vm-provision.sh
 ```
 
 Layout: `main.js` (window and IPC), `preload.js` (the only bridge), `lib/` (settings,
-backend, progress, setup, session), `renderer/` (plain HTML/CSS/JS), `bin/desktop-server.py`
-(the VM-side server), `bin/screen-stream.swift` (the capture process) and
-`bin/vm-provision.sh` (Xcode, simulator, Node, Yarn, Git).
+backend, phone detection, progress, setup, session), `renderer/` (plain HTML/CSS/JS),
+`bin/desktop-server.py` (the VM-side server), `bin/screen-stream.swift` (the capture
+process), `bin/phone-bridge.py` (host USB/NCM frame relay), `bin/phone-bridge-mac.c`
+(VM-side feth bridge) and `bin/vm-provision.sh` (Xcode, simulator, Node, Yarn, Git).

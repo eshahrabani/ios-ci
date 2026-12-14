@@ -49,6 +49,9 @@
 #ifndef SIOCSIFLLADDR
 #define SIOCSIFLLADDR _IOW('i', 60, struct ifreq)
 #endif
+#ifndef AF_NDRV
+#define AF_NDRV 27
+#endif
 
 #define IF_FAKE_S_CMD_SET_PEER 1
 
@@ -212,7 +215,7 @@ static int configure_bpf(int fd, const char *ifname) {
     if (ioctl(fd, BIOCSRTIMEOUT, &tv) < 0) return -1;
 
     /* Accept every frame; BIOCSSEESENT=0 limits us to host-originated frames. */
-    struct sock_filter insns[1];
+    struct bpf_insn insns[1];
     insns[0].code = BPF_RET | BPF_K;
     insns[0].jt = 0;
     insns[0].jf = 0;
@@ -428,7 +431,7 @@ static int handle_client(int fd) {
     if (send_all(fd, "OK\n", 3) < 0) return -1;
 
     if (read_line(fd, line, sizeof(line), 5000) < 0) return -1;
-    char kind[16] = "", mac[64] = "", udid[128] = "", name[256] = "", model[128] = "";
+    char mac[64] = "", udid[128] = "", name[256] = "", model[128] = "";
     char *save = NULL;
     char *p0 = strtok_r(line, "\t", &save);
     char *p1 = strtok_r(NULL, "\t", &save);
@@ -439,7 +442,6 @@ static int handle_client(int fd) {
         log_msg("rejecting malformed hello line");
         return -1;
     }
-    strncpy(kind, p0, sizeof(kind) - 1);
     strncpy(mac, p1, sizeof(mac) - 1);
     strncpy(udid, p2, sizeof(udid) - 1);
     strncpy(name, p3, sizeof(name) - 1);

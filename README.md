@@ -20,11 +20,15 @@ tailnet. Inside the VM, `bin/phone-bridge-mac.c` exposes those frames as a `feth
 interface; macOS `remoted`/CoreDevice discovers the phone exactly as if it were plugged
 into the Mac. On the phone, unlock it and tap **Trust** when Xcode first asks; enable
 **Developer Mode** under Settings → Privacy & Security if you have not already. Choose
-your signing team in Xcode as usual.
+your signing team in Xcode as usual. Keep the phone unlocked when Xcode installs or
+debugs; a locked phone can appear as a run destination but will not mount its
+developer disk image.
 
 ## Requirements
 
 - Node.js 22.12 or newer (for the app).
+- Python 3 and libusb 1.0 on the host (for the iPhone bridge; `libusb-1.0-0` on
+  Debian/Ubuntu).
 - `gh`, authenticated with `repo` and `workflow` scopes.
 - `tailscale`, connected to the tailnet.
 - On the runner repository: the `TAILSCALE_AUTH_KEY` secret, a reusable auth key

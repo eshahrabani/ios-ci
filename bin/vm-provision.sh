@@ -26,17 +26,11 @@ log "console user: ${CONSOLE_USER} (${CONSOLE_UID})"
 # 1. Xcode selection ---------------------------------------------------------
 SELECTED=$(xcode-select -p 2>/dev/null || true)
 if [[ "$SELECTED" != /Applications/Xcode*.app/Contents/Developer* ]]; then
-  if [[ -d /Applications/Xcode.app ]]; then
-    log "selecting /Applications/Xcode.app"
-    sudo -n xcode-select -s /Applications/Xcode.app/Contents/Developer \
-      || fail "could not select /Applications/Xcode.app"
-  else
-    NEWEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
-    [[ -n "$NEWEST" ]] || fail "no Xcode installation found in /Applications"
-    log "selecting $NEWEST"
-    sudo -n xcode-select -s "$NEWEST/Contents/Developer" \
-      || fail "could not select $NEWEST"
-  fi
+  NEWEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
+  [[ -n "$NEWEST" ]] || fail "no Xcode installation found in /Applications"
+  log "selecting $NEWEST"
+  sudo -n xcode-select -s "$NEWEST/Contents/Developer" \
+    || fail "could not select $NEWEST"
 fi
 
 sudo -n xcodebuild -license accept >/dev/null 2>&1 || true

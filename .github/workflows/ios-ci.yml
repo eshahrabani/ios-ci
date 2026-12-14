@@ -43,7 +43,7 @@ jobs:
   macos-desktop:
     name: macos-desktop
     # macos-26 is the arm64 image; macos-26-intel is the x64 image.
-    runs-on: ${{ inputs.runner_arch == 'x64' && 'macos-26-intel' || 'macos-26' }}
+    runs-on: ${{ inputs.runner_arch == 'x64' && 'macos-26-intel' || 'macos-15' }}
     # GitHub caps hosted jobs at 360 minutes; the hold is at most 300 plus setup.
     timeout-minutes: 360
     env:

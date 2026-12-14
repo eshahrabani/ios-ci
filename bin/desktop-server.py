@@ -81,6 +81,10 @@ TOOLS_LOCK = threading.Lock()
 TOOLS_CACHE = [0.0, {}]                 # expiry, flat facts
 TOOLS_TTL = 10.0
 ENV_FILE = "/tmp/ios-ci-env.json"
+PHONE_STATUS = "/tmp/ios-ci-phone-bridge.json"
+PHONE_LOCK = threading.Lock()
+PHONE_CACHE = [0.0, {}]
+PHONE_TTL = 5.0
 GIT_DIR = (".config", "ios-ci")
 GIT_CREDENTIALS_DIR = "credentials"
 GIT_LEGACY_TOKEN_NAME = "github-token"
@@ -343,6 +347,67 @@ def tools_facts():
         TOOLS_CACHE[0] = time.time() + TOOLS_TTL
         TOOLS_CACHE[1] = facts
     return dict(facts)
+
+
+def phone_facts():
+    """The macOS phone bridge status written by bin/phone-bridge-mac.c."""
+    try:
+        with open(PHONE_STATUS, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {"listening": False, "connected": False}
+    if not isinstance(data, dict):
+        return {"listening": False, "connected": False}
+    out = {}
+    for key in ("listening", "port", "connected", "interface", "udid", "name",
+                "model", "client", "rx_frames", "tx_frames", "updated"):
+        value = data.get(key)
+        if isinstance(value, bool):
+            out[key] = value
+        elif isinstance(value, (int, float)):
+            out[key] = value
+        elif isinstance(value, str) and len(value) <= 256:
+            out[key] = value
+    return out
+
+
+def devicectl_facts(force=False):
+    """Ask Xcode's CoreDevice stack what it sees, as the console user."""
+    now = time.time()
+    with PHONE_LOCK:
+        if not force and PHONE_CACHE[0] > now:
+            return dict(PHONE_CACHE[1])
+    ctx = console_context()
+    path = f"/tmp/ios-ci-devicectl-{os.getpid()}.json"
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    result = {"ok": False, "devices": [], "error": ""}
+    try:
+        proc = user_run(ctx, ["/usr/bin/xcrun", "devicectl", "list", "devices",
+                              "--json-output", path], timeout=20)
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as handle:
+                parsed = json.load(handle)
+            result = {
+                "ok": proc.returncode == 0,
+                "result": parsed.get("result", parsed),
+                "error": (proc.stderr or proc.stdout or "")[-800:] if proc.returncode else "",
+            }
+        else:
+            result["error"] = (proc.stderr or proc.stdout or "")[-800:]
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        result["error"] = str(exc)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    with PHONE_LOCK:
+        PHONE_CACHE[0] = time.time() + PHONE_TTL
+        PHONE_CACHE[1] = result
+    return dict(result)
 
 
 class GitSetupError(Exception):
@@ -1338,6 +1403,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.stream_frames()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
+        if url.path == "/phone":
+            force = query.get("refresh", ["0"])[0] == "1"
+            payload = {"bridge": phone_facts(), "devices": devicectl_facts(force=force)}
+            return self.send(json.dumps(payload), kind="application/json")
         if url.path == "/stats":
             now = time.time()
             # Computed before the frame lock: every subprocess-free fact, cached 10 s.
@@ -1364,7 +1433,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            "ms": stat.get("ms"), "delivered": stat.get("delivered"),
                            "encoded": stat.get("encoded"), "skipped": stat.get("skipped"),
                            "dw": stat.get("dw"), "dh": stat.get("dh"),
-                           "tools": tools}
+                           "tools": tools, "phone": phone_facts()}
             return self.send(json.dumps(payload), kind="application/json")
         if url.path in ("/frame.jpg", "/frame.png"):
             since = query.get("since", ["0"])[0]

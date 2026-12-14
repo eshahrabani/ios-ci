@@ -674,9 +674,11 @@ function timelineRow(step) {
 
 function renderChips(session) {
   const tools = session.tools || {};
+  const phone = session.phone || {};
   const hasFacts = Object.keys(tools).length > 0;
   const signature = JSON.stringify([hasFacts, tools.xcode, tools.ios_runtime,
-    tools.simulator, tools.simulator_udid, tools.node, tools.yarn, tools.git]);
+    tools.simulator, tools.simulator_udid, tools.node, tools.yarn, tools.git,
+    phone.present, phone.state, phone.message]);
   if (signature === ui.chipsSignature) return;
   ui.chipsSignature = signature;
   const box = $('session-chips');
@@ -698,6 +700,10 @@ function renderChips(session) {
     ? `installed${tools.ios_runtime ? ` · ${tools.ios_runtime}` : ''}`
     : 'not set up';
   box.appendChild(chip('iOS simulator', runtime, simulatorReady));
+  if (phone.present) {
+    const phoneOk = phone.state === 'connected';
+    box.appendChild(chip('iPhone', phoneOk ? 'connected' : (phone.message || 'waiting'), phoneOk));
+  }
   box.appendChild(chip('Node', tools.node || 'missing', Boolean(tools.node)));
   const yarnOk = /^4\./.test(tools.yarn || '');
   box.appendChild(chip('Yarn', tools.yarn || 'missing', yarnOk));

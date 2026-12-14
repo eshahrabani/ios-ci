@@ -227,6 +227,23 @@ jobs:
           fi
           echo "VM provisioning finished"
 
+          # iPhone passthrough is optional: a compile problem must not end the session.
+          PHONE_BRIDGE="$RUNNER_TEMP/phone-bridge-mac"
+          if curl -fsSL "https://raw.githubusercontent.com/${SERVER_REPO}/${SERVER_SHA}/bin/phone-bridge-mac.c" \
+              -o "$RUNNER_TEMP/phone-bridge-mac.c"; then
+            if xcrun clang -O2 -Wall -Wextra -o "$PHONE_BRIDGE" \
+                "$RUNNER_TEMP/phone-bridge-mac.c" > "$LOGS/phone-bridge-build.log" 2>&1; then
+              echo "phone bridge built: $PHONE_BRIDGE"
+            else
+              echo "warning: could not build the phone bridge"
+              tail -30 "$LOGS/phone-bridge-build.log" 2>/dev/null || true
+              rm -f "$PHONE_BRIDGE"
+            fi
+          else
+            echo "warning: could not fetch bin/phone-bridge-mac.c"
+          fi
+          echo "PHONE_BRIDGE=$PHONE_BRIDGE" >> "$GITHUB_ENV"
+
       # This step is the session: it opens the desktop, proves frames and input work,
       # and then holds the VM for the requested minutes. Captures run from this shell
       # because it carries the image's screen-recording grant: the console session is a
@@ -250,6 +267,7 @@ jobs:
             exit 1
           fi
           STREAM="${STREAM:-$RUNNER_TEMP/screen-stream}"
+          PHONE_BRIDGE="${PHONE_BRIDGE:-$RUNNER_TEMP/phone-bridge-mac}"
 
           sudo pmset -a displaysleep 0 sleep 0 disksleep 0 || true
           caffeinate -u -t 2 || true
@@ -296,6 +314,28 @@ jobs:
           fi
           HOST="${TS_IP:-$TS_DNS}"
           echo "tailnet address: ${HOST}"
+
+          # Raw Ethernet frames for a USB iPhone attached to the tester's host are
+          # relayed here and exposed to macOS as a feth NIC, so Xcode sees a normal
+          # local device. Optional: no iPhone is fine.
+          rm -f /tmp/ios-ci-phone-bridge.json
+          PHONE_BRIDGE_LOG="$LOGS/phone-bridge.log"
+          if [[ -x "$PHONE_BRIDGE" ]]; then
+            sudo nohup "$PHONE_BRIDGE" "$HOST" 6081 "$SESSION_TOKEN_HASH" \
+              /tmp/ios-ci-phone-bridge.json < /dev/null > "$PHONE_BRIDGE_LOG" 2>&1 &
+            for _ in $(seq 1 40); do
+              sudo lsof -iTCP:6081 -sTCP:LISTEN >/dev/null 2>&1 && break
+              sleep 0.25
+            done
+            if sudo lsof -iTCP:6081 -sTCP:LISTEN >/dev/null 2>&1; then
+              echo "phone bridge listening on ${HOST}:6081"
+            else
+              echo "warning: the phone bridge is not listening on 6081"
+              tail -20 "$PHONE_BRIDGE_LOG" 2>/dev/null || true
+            fi
+          else
+            echo "warning: phone bridge binary unavailable; iPhone passthrough disabled"
+          fi
 
           # IOS_CI_UPLOAD_HOME: `launchctl asuser` keeps the uid (root), so the server
           # cannot derive the tester's home from its own credentials.

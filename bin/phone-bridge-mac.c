@@ -1,0 +1,653 @@
+/*
+ * phone-bridge-mac: expose a USB-connected iPhone's private NCM Ethernet link
+ * to macOS as a normal interface, so Xcode can see, pair, build and debug it.
+ *
+ * A userspace relay on the Linux host captures raw Ethernet frames from the
+ * iPhone's Aux NCM interface and connects here over the tailnet.  This daemon
+ * creates a pair of feth (fake Ethernet) interfaces, exposes the primary as a
+ * real NIC to macOS, and pumps frames between its peer (NDRV/BPF) and the
+ * relay.  Root is required for feth, BPF and NDRV.
+ *
+ * Usage: phone-bridge-mac <listen-ip> <port> <session-token-hash> [status-file]
+ */
+
+#include <arpa/inet.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/bpf.h>
+#include <net/if.h>
+#include <net/ndrv.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdarg.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef SIOCIFCREATE
+#define SIOCIFCREATE _IOWR('i', 120, struct ifreq)
+#endif
+#ifndef SIOCIFDESTROY
+#define SIOCIFDESTROY _IOW('i', 121, struct ifreq)
+#endif
+#ifndef SIOCSDRVSPEC
+#define SIOCSDRVSPEC _IOW('i', 123, struct ifdrv)
+#endif
+#ifndef SIOCSIFLLADDR
+#define SIOCSIFLLADDR _IOW('i', 60, struct ifreq)
+#endif
+
+#define IF_FAKE_S_CMD_SET_PEER 1
+
+struct if_fake_request {
+    uint64_t iffr_reserved[4];
+    union {
+        char iffru_buf[128];
+        char iffru_peer_name[IFNAMSIZ];
+    } iffr_u;
+};
+
+#define MAX_FRAME 2048
+#define DEFAULT_STATUS_FILE "/tmp/ios-ci-phone-bridge.json"
+
+static volatile sig_atomic_t stop_requested = 0;
+static int g_mgmt = -1;
+static char g_feth[IFNAMSIZ] = "";
+static char g_peer[IFNAMSIZ] = "";
+static int g_feth_ready = 0;
+static int g_listen = -1;
+static int g_tcp = -1;
+static int g_bpf = -1;
+static int g_ndrv = -1;
+static const char *g_status_path = DEFAULT_STATUS_FILE;
+static char g_udid[128] = "";
+static char g_name[256] = "iPhone";
+static char g_model[128] = "iPhone";
+static char g_client[128] = "";
+static unsigned long long g_rx_frames = 0;
+static unsigned long long g_tx_frames = 0;
+static int g_connected = 0;
+static const char *g_listen_ip = "";
+static int g_listen_port = 0;
+static const char *g_expected_hash = "";
+
+static void on_signal(int sig) {
+    (void)sig;
+    stop_requested = 1;
+}
+
+static void log_msg(const char *fmt, ...) {
+    char ts[32];
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tmv);
+    fprintf(stderr, "[%s] [phone-bridge-mac] ", ts);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+static void write_status(void) {
+    if (!g_status_path || !*g_status_path) return;
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", g_status_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f,
+            "{\"listening\":true,\"port\":%d,\"connected\":%s,"
+            "\"interface\":\"%s\",\"udid\":\"%s\",\"name\":\"%s\","
+            "\"model\":\"%s\",\"client\":\"%s\",\"rx_frames\":%llu,"
+            "\"tx_frames\":%llu,\"updated\":%ld}\n",
+            g_listen_port, g_connected ? "true" : "false", g_feth,
+            g_udid, g_name, g_model, g_client, g_rx_frames, g_tx_frames,
+            (long)time(NULL));
+    fclose(f);
+    chmod(tmp, 0644);
+    rename(tmp, g_status_path);
+}
+
+static void set_feth_legacy_mode(void) {
+    int val = 0;
+    if (sysctlbyname("net.link.fake.txstart", NULL, NULL, &val, sizeof(val)) != 0) {
+        log_msg("warning: could not set net.link.fake.txstart=0: %s", strerror(errno));
+    }
+}
+
+static int create_feth(int mgmt, char name[IFNAMSIZ]) {
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, name, IFNAMSIZ - 1);
+    if (ioctl(mgmt, SIOCIFCREATE, &ifr) < 0) return -1;
+    strncpy(name, ifr.ifr_name, IFNAMSIZ - 1);
+    name[IFNAMSIZ - 1] = '\0';
+    return 0;
+}
+
+static int destroy_feth(int mgmt, const char *name) {
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, name, IFNAMSIZ - 1);
+    return ioctl(mgmt, SIOCIFDESTROY, &ifr);
+}
+
+static int peer_feth(int mgmt, const char *name, const char *peer_name) {
+    struct if_fake_request fake_req;
+    memset(&fake_req, 0, sizeof(fake_req));
+    strncpy(fake_req.iffr_u.iffru_peer_name, peer_name, IFNAMSIZ - 1);
+    struct ifdrv drv;
+    memset(&drv, 0, sizeof(drv));
+    strncpy(drv.ifd_name, name, IFNAMSIZ - 1);
+    drv.ifd_cmd = IF_FAKE_S_CMD_SET_PEER;
+    drv.ifd_len = sizeof(fake_req);
+    drv.ifd_data = &fake_req;
+    return ioctl(mgmt, SIOCSDRVSPEC, &drv);
+}
+
+static int set_if_flags(int mgmt, const char *name, int up) {
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, name, IFNAMSIZ - 1);
+    if (ioctl(mgmt, SIOCGIFFLAGS, &ifr) < 0) return -1;
+    if (up) ifr.ifr_flags |= IFF_UP;
+    else ifr.ifr_flags &= ~IFF_UP;
+    return ioctl(mgmt, SIOCSIFFLAGS, &ifr);
+}
+
+static int set_if_mtu(int mgmt, const char *name, int mtu) {
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, name, IFNAMSIZ - 1);
+    ifr.ifr_mtu = mtu;
+    return ioctl(mgmt, SIOCSIFMTU, &ifr);
+}
+
+static int set_if_mac(int mgmt, const char *name, const unsigned char mac[6]) {
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, name, IFNAMSIZ - 1);
+    ifr.ifr_addr.sa_len = 6;
+    ifr.ifr_addr.sa_family = AF_LINK;
+    memcpy(ifr.ifr_addr.sa_data, mac, 6);
+    return ioctl(mgmt, SIOCSIFLLADDR, &ifr);
+}
+
+static int set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int configure_bpf(int fd, const char *ifname) {
+    unsigned int buflen = 131072;
+    int one = 1, zero = 0;
+    struct ifreq ifr;
+    if (ioctl(fd, BIOCSBLEN, &buflen) < 0) return -1;
+    if (ioctl(fd, BIOCIMMEDIATE, &one) < 0) return -1;
+    if (ioctl(fd, BIOCSSEESENT, &zero) < 0) return -1;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
+    if (ioctl(fd, BIOCSETIF, &ifr) < 0) return -1;
+    if (ioctl(fd, BIOCSHDRCMPLT, &one) < 0) return -1;
+    if (ioctl(fd, BIOCPROMISC, NULL) < 0) return -1;
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 100000;
+    if (ioctl(fd, BIOCSRTIMEOUT, &tv) < 0) return -1;
+
+    /* Accept every frame; BIOCSSEESENT=0 limits us to host-originated frames. */
+    struct sock_filter insns[1];
+    insns[0].code = BPF_RET | BPF_K;
+    insns[0].jt = 0;
+    insns[0].jf = 0;
+    insns[0].k = 0xffffffffu;
+    struct bpf_program prog;
+    prog.bf_len = 1;
+    prog.bf_insns = insns;
+    if (ioctl(fd, BIOCSETF, &prog) < 0) return -1;
+    return 0;
+}
+
+static int open_bpf(void) {
+    int fd = open("/dev/bpf", O_RDWR | O_CLOEXEC);
+    if (fd >= 0) return fd;
+    char path[32];
+    for (int i = 1; i < 256; i++) {
+        snprintf(path, sizeof(path), "/dev/bpf%d", i);
+        fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd >= 0) return fd;
+        if (errno != EBUSY) return -1;
+    }
+    errno = ENOENT;
+    return -1;
+}
+
+static int bind_ndrv(int fd, const char *ifname) {
+    struct sockaddr_ndrv addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.snd_len = sizeof(addr);
+    addr.snd_family = AF_NDRV;
+    strncpy((char *)addr.snd_name, ifname, IFNAMSIZ - 1);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) return -1;
+    return 0;
+}
+
+static int create_bridge(const char *mac_str) {
+    if (g_feth_ready) return 0;
+    unsigned char mac[6];
+    unsigned int m[6];
+    if (sscanf(mac_str, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) {
+        log_msg("invalid host MAC from client: %s", mac_str);
+        return -1;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (m[i] > 0xff) return -1;
+        mac[i] = (unsigned char)m[i];
+    }
+    set_feth_legacy_mode();
+    g_mgmt = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g_mgmt < 0) return -1;
+    char peer[IFNAMSIZ] = "feth";
+    char primary[IFNAMSIZ] = "feth";
+    if (create_feth(g_mgmt, peer) < 0) {
+        log_msg("SIOCIFCREATE peer failed: %s", strerror(errno));
+        return -1;
+    }
+    usleep(100);
+    if (create_feth(g_mgmt, primary) < 0) {
+        log_msg("SIOCIFCREATE primary failed: %s", strerror(errno));
+        destroy_feth(g_mgmt, peer);
+        return -1;
+    }
+    usleep(100);
+    if (peer_feth(g_mgmt, peer, primary) < 0) {
+        log_msg("peering feth interfaces failed: %s", strerror(errno));
+        destroy_feth(g_mgmt, primary);
+        destroy_feth(g_mgmt, peer);
+        return -1;
+    }
+    usleep(100);
+
+    int ndrv = socket(AF_NDRV, SOCK_RAW, 0);
+    if (ndrv < 0 || bind_ndrv(ndrv, peer) < 0) {
+        log_msg("NDRV socket setup failed: %s", strerror(errno));
+        if (ndrv >= 0) close(ndrv);
+        destroy_feth(g_mgmt, primary);
+        destroy_feth(g_mgmt, peer);
+        return -1;
+    }
+    int bpf = open_bpf();
+    if (bpf < 0 || configure_bpf(bpf, peer) < 0) {
+        log_msg("BPF setup failed: %s", strerror(errno));
+        if (bpf >= 0) close(bpf);
+        close(ndrv);
+        destroy_feth(g_mgmt, primary);
+        destroy_feth(g_mgmt, peer);
+        return -1;
+    }
+    set_nonblocking(bpf);
+
+    if (set_if_mac(g_mgmt, primary, mac) < 0) {
+        log_msg("warning: could not set feth MAC: %s", strerror(errno));
+    }
+    set_if_mtu(g_mgmt, primary, 1500);
+    set_if_mtu(g_mgmt, peer, 1500);
+    if (set_if_flags(g_mgmt, primary, 1) < 0) {
+        log_msg("failed to bring %s up: %s", primary, strerror(errno));
+    }
+    if (set_if_flags(g_mgmt, peer, 1) < 0) {
+        log_msg("failed to bring %s up: %s", peer, strerror(errno));
+    }
+    strncpy(g_peer, peer, IFNAMSIZ - 1);
+    strncpy(g_feth, primary, IFNAMSIZ - 1);
+    g_ndrv = ndrv;
+    g_bpf = bpf;
+    g_feth_ready = 1;
+    log_msg("created %s (peer %s) with MAC %s", g_feth, g_peer, mac_str);
+    return 0;
+}
+
+static void destroy_bridge(void) {
+    if (g_tcp >= 0) { close(g_tcp); g_tcp = -1; }
+    if (g_ndrv >= 0) { close(g_ndrv); g_ndrv = -1; }
+    if (g_bpf >= 0) { close(g_bpf); g_bpf = -1; }
+    if (g_feth_ready) {
+        if (g_peer[0]) destroy_feth(g_mgmt, g_peer);
+        if (g_feth[0]) destroy_feth(g_mgmt, g_feth);
+        g_feth_ready = 0;
+        g_feth[0] = g_peer[0] = '\0';
+    }
+    if (g_mgmt >= 0) { close(g_mgmt); g_mgmt = -1; }
+}
+
+static int send_all(int fd, const void *buf, size_t len) {
+    const unsigned char *p = buf;
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int send_frame(int fd, const unsigned char *frame, size_t len) {
+    unsigned char hdr[4];
+    hdr[0] = (unsigned char)((len >> 24) & 0xff);
+    hdr[1] = (unsigned char)((len >> 16) & 0xff);
+    hdr[2] = (unsigned char)((len >> 8) & 0xff);
+    hdr[3] = (unsigned char)(len & 0xff);
+    if (send_all(fd, hdr, 4) < 0) return -1;
+    return send_all(fd, frame, len);
+}
+
+static int read_line(int fd, char *out, size_t outsz, int timeout_ms) {
+    size_t used = 0;
+    while (used + 1 < outsz) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        char c;
+        ssize_t n = recv(fd, &c, 1, 0);
+        if (n <= 0) return -1;
+        if (c == '\n') {
+            out[used] = '\0';
+            return (int)used;
+        }
+        if (c != '\r') out[used++] = c;
+    }
+    return -1;
+}
+
+static int verify_token(const char *token, const char *expected_hex) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(token, (CC_LONG)strlen(token), digest);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    }
+    if (strlen(expected_hex) != CC_SHA256_DIGEST_LENGTH * 2) return 0;
+    unsigned char diff = 0;
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH * 2; i++) {
+        char a = hex[i];
+        char b = expected_hex[i];
+        if (a >= 'A' && a <= 'F') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'F') b = (char)(b - 'A' + 'a');
+        diff |= (unsigned char)(a ^ b);
+    }
+    return diff == 0;
+}
+
+static void sanitize_field(char *dst, size_t dstsz, const char *src) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 1 < dstsz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x20 || c == '"' || c == '\\') continue;
+        dst[j++] = (char)c;
+    }
+    dst[j] = '\0';
+}
+
+static int handle_client(int fd) {
+    char line[1024];
+    char tok[256] = "";
+    int ver = 0;
+    if (read_line(fd, line, sizeof(line), 5000) < 0) return -1;
+    if (sscanf(line, "IOSCI-PHONE %d %255s", &ver, tok) != 2 || ver != 1) {
+        log_msg("rejecting malformed auth line");
+        return -1;
+    }
+    if (!verify_token(tok, g_expected_hash)) {
+        log_msg("rejecting client with bad session token");
+        return -1;
+    }
+    if (send_all(fd, "OK\n", 3) < 0) return -1;
+
+    if (read_line(fd, line, sizeof(line), 5000) < 0) return -1;
+    char kind[16] = "", mac[64] = "", udid[128] = "", name[256] = "", model[128] = "";
+    char *save = NULL;
+    char *p0 = strtok_r(line, "\t", &save);
+    char *p1 = strtok_r(NULL, "\t", &save);
+    char *p2 = strtok_r(NULL, "\t", &save);
+    char *p3 = strtok_r(NULL, "\t", &save);
+    char *p4 = strtok_r(NULL, "\t", &save);
+    if (!p0 || !p1 || !p2 || !p3 || strcmp(p0, "hello") != 0) {
+        log_msg("rejecting malformed hello line");
+        return -1;
+    }
+    strncpy(kind, p0, sizeof(kind) - 1);
+    strncpy(mac, p1, sizeof(mac) - 1);
+    strncpy(udid, p2, sizeof(udid) - 1);
+    strncpy(name, p3, sizeof(name) - 1);
+    strncpy(model, p4 ? p4 : "iPhone", sizeof(model) - 1);
+    if (create_bridge(mac) < 0) return -1;
+    sanitize_field(g_udid, sizeof(g_udid), udid);
+    sanitize_field(g_name, sizeof(g_name), name);
+    sanitize_field(g_model, sizeof(g_model), model);
+    struct sockaddr_in peer;
+    socklen_t peerlen = sizeof(peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &peerlen) == 0) {
+        inet_ntop(AF_INET, &peer.sin_addr, g_client, sizeof(g_client));
+    }
+    if (send_all(fd, "READY\n", 6) < 0) return -1;
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    set_nonblocking(fd);
+    g_tcp = fd;
+    g_connected = 1;
+    log_msg("relay connected from %s for %s (%s)", g_client, g_name, g_udid);
+    write_status();
+    return 0;
+}
+
+static void relay_loop(void) {
+    unsigned char bbuf[131072];
+    unsigned char *inbuf = malloc(65536);
+    if (!inbuf) return;
+    size_t inlen = 0;
+    time_t last_status = 0;
+
+    while (!stop_requested && g_tcp >= 0) {
+        struct pollfd pfds[2];
+        pfds[0].fd = g_bpf;
+        pfds[0].events = POLLIN;
+        pfds[1].fd = g_tcp;
+        pfds[1].events = POLLIN;
+        int pr = poll(pfds, 2, 200);
+        if (pr < 0 && errno != EINTR) break;
+
+        if (pfds[0].revents & POLLIN) {
+            for (;;) {
+                ssize_t n = read(g_bpf, bbuf, sizeof(bbuf));
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    break;
+                }
+                if (n == 0) break;
+                size_t off = 0;
+                while (off + sizeof(struct bpf_hdr) <= (size_t)n) {
+                    struct bpf_hdr *bh = (struct bpf_hdr *)(bbuf + off);
+                    size_t hdrlen = bh->bh_hdrlen;
+                    size_t caplen = bh->bh_caplen;
+                    if (hdrlen < sizeof(struct bpf_hdr) || off + hdrlen + caplen > (size_t)n) break;
+                    const unsigned char *frame = bbuf + off + hdrlen;
+                    if (caplen >= 14 && caplen <= MAX_FRAME) {
+                        if (send_frame(g_tcp, frame, caplen) < 0) {
+                            log_msg("relay send failed; disconnecting");
+                            goto disconnected;
+                        }
+                        g_tx_frames++;
+                    }
+                    size_t step = BPF_WORDALIGN(hdrlen + caplen);
+                    if (step == 0) break;
+                    off += step;
+                }
+                if ((size_t)n < sizeof(bbuf)) break;
+            }
+        }
+
+        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            for (;;) {
+                ssize_t n = recv(g_tcp, inbuf + inlen, 65536 - inlen, 0);
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    log_msg("relay recv failed: %s", strerror(errno));
+                    goto disconnected;
+                }
+                if (n == 0) {
+                    log_msg("relay closed");
+                    goto disconnected;
+                }
+                inlen += (size_t)n;
+                while (inlen >= 4) {
+                    uint32_t flen = ((uint32_t)inbuf[0] << 24) |
+                                    ((uint32_t)inbuf[1] << 16) |
+                                    ((uint32_t)inbuf[2] << 8) |
+                                    (uint32_t)inbuf[3];
+                    if (flen < 14 || flen > MAX_FRAME) {
+                        log_msg("invalid frame length %u", flen);
+                        goto disconnected;
+                    }
+                    if (inlen < 4 + flen) break;
+                    const unsigned char *frame = inbuf + 4;
+                    ssize_t wr = write(g_ndrv, frame, flen);
+                    if (wr < 0) {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        log_msg("NDRV write failed: %s", strerror(errno));
+                        goto disconnected;
+                    }
+                    if ((size_t)wr != flen) {
+                        log_msg("short NDRV write %zd/%u", wr, flen);
+                        goto disconnected;
+                    }
+                    g_rx_frames++;
+                    size_t consumed = 4 + flen;
+                    memmove(inbuf, inbuf + consumed, inlen - consumed);
+                    inlen -= consumed;
+                }
+                if (inlen >= 65536) {
+                    log_msg("relay input buffer overflow");
+                    goto disconnected;
+                }
+            }
+        }
+        time_t now = time(NULL);
+        if (now != last_status) {
+            last_status = now;
+            write_status();
+        }
+    }
+
+disconnected:
+    free(inbuf);
+    if (g_tcp >= 0) {
+        close(g_tcp);
+        g_tcp = -1;
+    }
+    g_connected = 0;
+    write_status();
+    log_msg("relay disconnected");
+}
+
+static int open_listener(const char *host, int port) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    char portstr[16];
+    snprintf(portstr, sizeof(portstr), "%d", port);
+    int rc = getaddrinfo(host, portstr, &hints, &res);
+    if (rc != 0) {
+        log_msg("cannot resolve %s: %s", host, gai_strerror(rc));
+        return -1;
+    }
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        return -1;
+    }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(fd, res->ai_addr, res->ai_addrlen) < 0) {
+        log_msg("bind %s:%d failed: %s", host, port, strerror(errno));
+        close(fd);
+        freeaddrinfo(res);
+        return -1;
+    }
+    freeaddrinfo(res);
+    if (listen(fd, 4) < 0) {
+        log_msg("listen failed: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s <listen-ip> <port> <token-sha256> [status-file]\n", argv[0]);
+        return 2;
+    }
+    g_listen_ip = argv[1];
+    g_listen_port = atoi(argv[2]);
+    g_expected_hash = argv[3];
+    if (argc >= 5) g_status_path = argv[4];
+
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+    signal(SIGPIPE, SIG_IGN);
+
+    g_listen = open_listener(g_listen_ip, g_listen_port);
+    if (g_listen < 0) return 1;
+    set_nonblocking(g_listen);
+    log_msg("listening on %s:%d", g_listen_ip, g_listen_port);
+    write_status();
+
+    while (!stop_requested) {
+        struct pollfd pfd = { .fd = g_listen, .events = POLLIN };
+        int pr = poll(&pfd, 1, 500);
+        if (pr <= 0) continue;
+        int cfd = accept(g_listen, NULL, NULL);
+        if (cfd < 0) {
+            if (errno != EINTR && errno != EAGAIN) log_msg("accept failed: %s", strerror(errno));
+            continue;
+        }
+        if (handle_client(cfd) < 0) {
+            close(cfd);
+            continue;
+        }
+        relay_loop();
+    }
+
+    if (g_listen >= 0) close(g_listen);
+    destroy_bridge();
+    g_connected = 0;
+    write_status();
+    log_msg("stopped");
+    return 0;
+}

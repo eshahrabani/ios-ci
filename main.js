@@ -181,6 +181,10 @@ app.whenReady().then(() => {
   controller.init();
 });
 
+app.on('before-quit', () => {
+  if (controller) controller.dispose();
+});
+
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });

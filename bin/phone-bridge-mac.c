@@ -375,7 +375,8 @@ static int create_bridge(const char *mac_str) {
     g_ndrv = ndrv;
     g_bpf = bpf;
     g_feth_ready = 1;
-    log_msg("created %s (peer %s) with MAC %s", g_feth, g_peer, mac_str);
+    log_msg("created %s (peer %s) with MAC %s; bpf=%d attached to %s",
+            g_feth, g_peer, mac_str, bpf, peer);
     write_status();
     return 0;
 }
@@ -525,6 +526,9 @@ static void relay_loop(void) {
     if (!inbuf) return;
     size_t inlen = 0;
     time_t last_status = 0;
+    int bpf_ok_logged = 0;
+    int bpf_err_logged = 0;
+    log_msg("relay loop started bpf=%d tcp=%d", g_bpf, g_tcp);
 
     while (!stop_requested && g_tcp >= 0) {
         fd_set rfds;
@@ -543,12 +547,21 @@ static void relay_loop(void) {
 
         if (FD_ISSET(g_bpf, &rfds)) {
             for (;;) {
+                errno = 0;
                 ssize_t n = read(g_bpf, bbuf, sizeof(bbuf));
                 if (n < 0) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (!bpf_err_logged) {
+                        bpf_err_logged = 1;
+                        log_msg("BPF read failed: %s (errno=%d)", strerror(errno), errno);
+                    }
                     break;
                 }
                 if (n == 0) break;
+                if (!bpf_ok_logged) {
+                    bpf_ok_logged = 1;
+                    log_msg("BPF read returned %zd bytes", n);
+                }
                 size_t off = 0;
                 while (off + sizeof(struct bpf_hdr) <= (size_t)n) {
                     struct bpf_hdr *bh = (struct bpf_hdr *)(bbuf + off);

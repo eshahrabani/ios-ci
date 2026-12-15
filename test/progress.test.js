@@ -30,13 +30,34 @@ const RUNNING_RUN = {
 
 const NOW = Date.parse('2024-01-02T12:00:30Z') / 1000;
 
-test('a queued run measures only the queue', () => {
-  const result = estimate(QUEUE_RUN, { now: NOW });
+ test('a queued run measures only the queue', () => {
+   const result = estimate(QUEUE_RUN, { now: NOW });
+   assert.equal(result.percent, 50);
+   assert.equal(result.eta, 10);
+   assert.equal(result.phase, 'Waiting for a macOS runner');
+   assert.deepEqual(result.steps, []);
+   assert.equal(result.elapsed, 10);
+ });
+
+test('a queued job with no published steps stays in the runner queue', () => {
+  const run = {
+    createdAt: '2024-01-02T12:00:20Z',
+    status: 'queued',
+    conclusion: null,
+    jobs: [{
+      name: 'macos-desktop',
+      status: 'queued',
+      startedAt: '2024-01-02T12:00:25Z',
+      completedAt: '0001-01-01T00:00:00Z',
+      runnerName: null,
+      steps: [],
+    }],
+  };
+  const result = estimate(run, { now: NOW });
+  assert.equal(result.phase, 'Waiting for a macOS runner');
   assert.equal(result.percent, 50);
   assert.equal(result.eta, 10);
-  assert.equal(result.phase, 'Waiting for a macOS runner');
   assert.deepEqual(result.steps, []);
-  assert.equal(result.elapsed, 10);
 });
 
 test('a running job weights completed, current and future steps', () => {

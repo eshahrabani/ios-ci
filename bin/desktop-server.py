@@ -527,6 +527,8 @@ def restore_device_support(stream, length, name):
                     raise ValueError("unsafe archive member")
                 if parts[0] != name:
                     raise ValueError("archive must contain the %s folder" % name)
+                if len(parts) == 2 and parts[1] in DEVICE_SUPPORT_LOCKS:
+                    continue
                 if member.issym() or member.islnk() or member.isdev() or member.isfifo():
                     raise ValueError("links and devices are not allowed in symbols")
                 target = os.path.join(staging, *parts)
@@ -564,6 +566,10 @@ def restore_device_support(stream, length, name):
         elif os.path.lexists(target):
             os.unlink(target)
         os.replace(source, target)
+        for lock in DEVICE_SUPPORT_LOCKS:
+            path = os.path.join(target, lock)
+            if os.path.lexists(path):
+                os.unlink(path)
         shutil.rmtree(staging, ignore_errors=True)
         hand_over(target)
         invalidate_device_support()

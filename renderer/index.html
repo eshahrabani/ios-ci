@@ -206,6 +206,7 @@
               <ol class="timeline" id="session-timeline"></ol>
               <div class="chips" id="session-chips"></div>
               <p class="git-line" id="session-git"></p>
+              <p class="git-line" id="session-prep" hidden></p>
               <div class="inline-error" id="session-error" hidden>
                 <p id="session-error-text"></p>
                 <div class="error-actions">
@@ -326,6 +327,39 @@
             <div class="field">
               <label for="settings-git-email">Email</label>
               <input id="settings-git-email" type="text" spellcheck="false" placeholder="Resolved from git or GitHub">
+            </div>
+          </div>
+
+          <div class="card settings-card">
+            <h3>Apple signing</h3>
+            <p class="helper">An App Store Connect team API key for automatic signing. Stored on this machine and installed into each VM.</p>
+            <div class="field">
+              <label for="settings-apple-key-id">Key ID</label>
+              <input id="settings-apple-key-id" type="text" spellcheck="false" autocomplete="off" placeholder="ABCDE12345">
+            </div>
+            <div class="field">
+              <label for="settings-apple-issuer-id">Issuer ID</label>
+              <input id="settings-apple-issuer-id" type="text" spellcheck="false" autocomplete="off" placeholder="00000000-0000-0000-0000-000000000000">
+            </div>
+            <div class="field">
+              <span class="field-label">Private key (.p8)</span>
+              <div class="input-row">
+                <input id="settings-apple-key-file" type="text" readonly placeholder="AuthKey_ABCDE12345.p8">
+                <button class="btn secondary" id="settings-apple-browse">Choose…</button>
+              </div>
+            </div>
+            <p class="field-note" id="settings-apple-note" hidden></p>
+            <div class="button-row">
+              <button class="btn secondary" id="settings-apple-save">Save Apple key</button>
+              <button class="btn ghost" id="settings-apple-remove">Remove</button>
+            </div>
+          </div>
+
+          <div class="card settings-card">
+            <h3>iPhone symbols cache</h3>
+            <p class="helper" id="settings-symbols-summary">Cached locally after the first Xcode copy.</p>
+            <div class="button-row">
+              <button class="btn ghost" id="settings-symbols-clear">Clear cache</button>
             </div>
           </div>
 

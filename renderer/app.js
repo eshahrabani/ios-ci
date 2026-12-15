@@ -52,6 +52,9 @@ const ui = {
   starting: false,
   startError: '',
   copyPending: false,
+  appleKeyPath: '',
+  appleKeyError: '',
+  appleSignature: '',
   duration: 30,
   custom: false,
   desktopTarget: null,
@@ -78,6 +81,22 @@ function archLabel(arch) {
   if (arch === 'arm64') return 'Apple Silicon';
   if (arch === 'x64') return 'Intel';
   return '';
+}
+
+function formatBytes(value) {
+  let size = Number(value) || 0;
+  const units = ['B', 'kB', 'MB', 'GB'];
+  for (const unit of units) {
+    if (size < 1000 || unit === 'GB') {
+      return unit === 'B' ? `${Math.round(size)} B` : `${size.toFixed(1)} ${unit}`;
+    }
+    size /= 1000;
+  }
+  return `${size.toFixed(1)} GB`;
+}
+
+function basename(file) {
+  return String(file || '').split(/[\\/]/).filter(Boolean).pop() || '';
 }
 
 function shortDuration(value) {
@@ -158,6 +177,8 @@ function applyState(next) {
     setValue($('copy-dir'), next.settings.copyDir || '');
     setValue($('copy-name'), next.settings.copyName || '');
     setChecked($('copy-excludes'), next.settings.excludeDefaults !== false);
+    setValue($('settings-apple-key-id'), next.settings.appleKeyId || '');
+    setValue($('settings-apple-issuer-id'), next.settings.appleIssuerId || '');
     if (next.session.light === 'ready' && next.session.url) {
       ui.desktopTarget = { runId: next.session.runId, url: next.session.url };
       setView('desktop');
@@ -587,6 +608,7 @@ function renderSessionMain() {
   renderTimeline(session);
   renderChips(session);
   renderGitLine(session);
+  renderPrepLine(session);
 
   const error = session.error;
   $('session-error').hidden = !error;
@@ -708,6 +730,32 @@ function renderChips(session) {
   const yarnOk = /^4\./.test(tools.yarn || '');
   box.appendChild(chip('Yarn', tools.yarn || 'missing', yarnOk));
   box.appendChild(chip('Git', tools.git || 'missing', Boolean(tools.git)));
+}
+
+function renderPrepLine(session) {
+  const line = $('session-prep');
+  const support = session.deviceSupport || {};
+  const apple = session.appleSetup || {};
+  const messages = [];
+  if (support.message && support.state !== 'idle') messages.push(support.message);
+  if (apple.message && apple.state !== 'idle') messages.push(apple.message);
+  line.hidden = messages.length === 0;
+  if (!messages.length) return;
+  line.textContent = '';
+  line.className = 'git-line';
+  const active = support.state === 'restoring' || support.state === 'saving'
+    || apple.state === 'configuring';
+  const failed = support.state === 'failed' || apple.state === 'failed';
+  if (active) {
+    line.appendChild(el('span', 'spinner'));
+  } else if (failed) {
+    line.classList.add('failed');
+    line.innerHTML = icon('alert');
+  } else {
+    line.classList.add('success');
+    line.innerHTML = icon('check');
+  }
+  line.appendChild(el('span', '', messages.join(' · ')));
 }
 
 function renderGitLine(session) {
@@ -1048,6 +1096,45 @@ function renderSettings() {
   $('settings-git-name').placeholder = identity.name || 'Resolved from git or GitHub';
   $('settings-git-email').placeholder = identity.email || 'Resolved from git or GitHub';
 
+  const appleSignature = `${settings.appleKeyId || ''}|${settings.appleIssuerId || ''}|${Boolean(settings.appleKeyConfigured)}`;
+  if (ui.appleSignature !== appleSignature) {
+    ui.appleSignature = appleSignature;
+    $('settings-apple-key-id').value = settings.appleKeyId || '';
+    $('settings-apple-issuer-id').value = settings.appleIssuerId || '';
+  }
+  const appleKeyInput = $('settings-apple-key-file');
+  if (ui.appleKeyPath) {
+    appleKeyInput.value = basename(ui.appleKeyPath);
+    appleKeyInput.placeholder = 'AuthKey_ABCDE12345.p8';
+  } else {
+    appleKeyInput.value = '';
+    appleKeyInput.placeholder = settings.appleKeyConfigured
+      ? `Saved · AuthKey_${settings.appleKeyId}.p8`
+      : 'AuthKey_ABCDE12345.p8';
+  }
+  const appleNote = $('settings-apple-note');
+  appleNote.className = 'field-note';
+  if (ui.appleKeyError) {
+    appleNote.hidden = false;
+    appleNote.classList.add('error-text');
+    appleNote.textContent = ui.appleKeyError;
+  } else if (settings.appleKeyConfigured) {
+    appleNote.hidden = false;
+    appleNote.textContent = `Configured · ${settings.appleKeyId}`;
+  } else if (settings.appleKeyId || settings.appleIssuerId) {
+    appleNote.hidden = false;
+    appleNote.classList.add('error-text');
+    appleNote.textContent = 'Key file missing — choose the .p8 file and save again.';
+  } else {
+    appleNote.hidden = true;
+    appleNote.textContent = '';
+  }
+
+  const cache = state.deviceSupportCache || { entries: [], count: 0, bytes: 0 };
+  $('settings-symbols-summary').textContent = cache.count
+    ? `${cache.count} cached iOS build${cache.count === 1 ? '' : 's'} · ${formatBytes(cache.bytes)} · ${cache.entries.map((entry) => entry.name).join(', ')}`
+    : 'No cached device symbols yet. After Xcode finishes its first copy for the iPhone, the symbols are saved here automatically.';
+
   const secret = (setup.checks || []).find((check) => check.id === 'secret');
   const status = $('settings-key-status');
   status.className = 'key-status';
@@ -1379,6 +1466,49 @@ function wireEvents() {
   $('settings-create-key').addEventListener('click', () => openExternal(TAILSCALE_KEYS));
   $('settings-recheck').addEventListener('click', async () => applyState(await api.checkSetup()));
   $('settings-open-setup').addEventListener('click', openSetup);
+
+  $('settings-apple-browse').addEventListener('click', async () => {
+    const file = await api.chooseAppleKey();
+    if (!file) return;
+    ui.appleKeyPath = file;
+    ui.appleKeyError = '';
+    const match = /^AuthKey_([A-Za-z0-9]{10})\.p8$/.exec(basename(file));
+    if (match && !$('settings-apple-key-id').value.trim()) {
+      $('settings-apple-key-id').value = match[1];
+    }
+    renderSettings();
+  });
+  $('settings-apple-save').addEventListener('click', async () => {
+    const button = $('settings-apple-save');
+    button.disabled = true;
+    const result = await api.saveAppleKey({
+      keyId: $('settings-apple-key-id').value.trim(),
+      issuerId: $('settings-apple-issuer-id').value.trim(),
+      filePath: ui.appleKeyPath,
+    });
+    button.disabled = false;
+    if (!result || !result.ok) {
+      ui.appleKeyError = (result && result.error) || 'Could not save the Apple key.';
+      renderSettings();
+      return;
+    }
+    ui.appleKeyPath = '';
+    ui.appleKeyError = '';
+    if (result.state) applyState(result.state);
+    toast('Apple signing key saved');
+  });
+  $('settings-apple-remove').addEventListener('click', async () => {
+    const result = await api.removeAppleKey();
+    ui.appleKeyPath = '';
+    ui.appleKeyError = '';
+    if (result && result.state) applyState(result.state);
+    toast('Apple signing key removed');
+  });
+  $('settings-symbols-clear').addEventListener('click', async () => {
+    const result = await api.clearSymbolCache();
+    if (result && result.state) applyState(result.state);
+    toast('Symbol cache cleared');
+  });
 
   document.addEventListener('keydown', (event) => {
     const command = event.metaKey || event.ctrlKey;

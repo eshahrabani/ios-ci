@@ -74,11 +74,22 @@ repository; `IOS_CI_REF` dispatches a branch instead of `main`.
   is saved in the settings file and dispatched as `runner_arch`.
 * An iPhone simulator is created for the newest iOS runtime but is not booted. Launch it
   in the VM with Simulator.app or `xcrun simctl boot <udid>` when you want it.
-* A USB-connected iPhone is detected automatically when the desktop is ready. The phone
-  can be plugged in before or during the session; unplugging it removes its Xcode run
-  destination, and plugging it back in restores the bridge. The app's **iPhone** chip
-  turns green once the VM is holding the phone link. The Mac-side bridge runs on TCP
-  6081 over the tailnet and requires the session token; it accepts one host at a time.
+ * A USB-connected iPhone is detected automatically when the desktop is ready. The phone
+   can be plugged in before or during the session; unplugging it removes its Xcode run
+   destination, and plugging it back in restores the bridge. The app's **iPhone** chip
+   turns green once the VM is holding the phone link. The Mac-side bridge runs on TCP
+   6081 over the tailnet and requires the session token; it accepts one host at a time.
+ * Xcode copies 3–6 GB of iOS DeviceSupport symbols the first time it connects to a new
+   iPhone/iOS build. When that copy finishes, the app saves the folder on the host
+   (under `userData/device-support`) and uploads it into subsequent VMs before their
+   desktop opens, so the next VM skips the phone-to-Mac copy. The cache is keyed by the
+   iOS build, appears under **Settings → iPhone symbols cache**, and can be cleared there.
+ * **Settings → Apple signing** stores an App Store Connect team API key (`.p8`, Key ID,
+   Issuer ID) once, mode 0600 on the host. Every VM receives it under
+   `~/.config/ios-ci/apple/`; `~/.config/ios-ci/apple/xcodebuild` adds the
+   `-authenticationKey*` and `-allowProvisioningUpdates` flags automatically. Apple ID
+   passwords are not stored: Xcode Account sign-in requires interactive two-factor
+   authentication and keeps its session in the VM-local data protection keychain.
 * The duration is 15, 30, 60 or 120 minutes, or 1–300 custom. The clock starts when the
   desktop is ready, not at dispatch.
 * The app polls `gh` and the runner's `/stats`, and turns green only when frames, input,
@@ -113,8 +124,8 @@ python3 -m py_compile bin/desktop-server.py
 bash -n bin/vm-provision.sh
 ```
 
-Layout: `main.js` (window and IPC), `preload.js` (the only bridge), `lib/` (settings,
-backend, phone detection, progress, setup, session), `renderer/` (plain HTML/CSS/JS),
+ Layout: `main.js` (window and IPC), `preload.js` (the only bridge), `lib/` (settings,
+ backend, phone detection, symbol cache, progress, setup, session), `renderer/` (plain HTML/CSS/JS),
 `bin/desktop-server.py` (the VM-side server), `bin/screen-stream.swift` (the capture
 process), `bin/phone-bridge.py` (host USB/NCM frame relay), `bin/phone-bridge-mac.c`
 (VM-side feth bridge) and `bin/vm-provision.sh` (Xcode, simulator, Node, Yarn, Git).

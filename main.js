@@ -135,6 +135,19 @@ function registerIpc() {
     if (result.canceled || !result.filePaths.length) return null;
     return result.filePaths[0];
   });
+  ipcMain.handle('iosci:choose-apple-key', async () => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose App Store Connect API key',
+      properties: ['openFile'],
+      filters: [{ name: 'Apple private key', extensions: ['p8'] }],
+    });
+    if (result.canceled || !result.filePaths.length) return null;
+    return result.filePaths[0];
+  });
+  ipcMain.handle('iosci:save-apple-key', (_event, request) =>
+    controller.saveAppleKey(request && typeof request === 'object' ? request : {}));
+  ipcMain.handle('iosci:remove-apple-key', () => controller.removeAppleKey());
+  ipcMain.handle('iosci:clear-symbol-cache', () => controller.clearDeviceSupportCache());
   ipcMain.handle('iosci:start', (_event, request) => controller.start(request || {}));
   ipcMain.handle('iosci:refresh', async () => {
     await controller.refresh();

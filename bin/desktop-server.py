@@ -25,8 +25,13 @@ request/response round trip per character.
 input was verified: `input_checked` says the probe ran, `input_ok` says the click changed
 the screen. A client turns its light green only when frames and input both work.
 
-Uploads go the other way: POST /upload?t=<token>&name=<dir> stores a tar.gz in the
-tester's home, so a directory from their machine appears inside the session.
+ Uploads go the other way: POST /upload?t=<token>&name=<dir> stores a tar.gz in the
+ tester's home, so a directory from their machine appears inside the session.
+
+Xcode's iOS DeviceSupport symbols are cached by the client: GET /device-support
+reports completed folders, GET /device-support.tar.gz streams one, and POST
+/device-support restores a host-cached folder before Xcode starts. POST /apple-setup
+installs an App Store Connect team API key for xcodebuild automatic signing.
 
 Git credentials arrive through POST /git-setup: the local identity and one credential
 per host (GitHub, GitLab, or a remote of the copied folder) are written into the console
@@ -48,6 +53,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -69,6 +75,15 @@ INPUT_CHECKED = "/tmp/desktop-input-checked"   # the self-test ran at all
 UPLOAD_MAX = 4 * 1024 ** 3              # refuse anything larger: 4 GiB of tar.gz
 UPLOAD_CHUNK = 1024 * 1024
 UPLOAD_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
+DEVICE_SUPPORT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._(),+-]{0,127}")
+DEVICE_SUPPORT_MAX_UPLOAD = 8 * 1024 ** 3
+DEVICE_SUPPORT_MAX_EXTRACTED = 12 * 1024 ** 3
+DEVICE_SUPPORT_MAX_FILES = 200000
+DEVICE_SUPPORT_TTL = 4.0
+DEVICE_SUPPORT_STABLE_SECS = 8.0
+DEVICE_SUPPORT_LOCKS = (".copying_lock", ".processing_lock")
+APPLE_DIR = (".config", "ios-ci", "apple")
+APPLE_BODY_MAX = 16 * 1024
 INPUT_PORT = int(os.environ.get("INPUT_PORT", "7777"))
 INPUT_SOCKET = [None]                   # connection to the capture process's input agent
 INPUT_QUEUE = collections.deque()       # one ordered queue: keystrokes must not reorder
@@ -92,6 +107,9 @@ GIT_HELPER_NAME = "git-credential-ios-ci"
 GIT_MARKER_NAME = "git-configured.json"
 GIT_BODY_MAX = 64 * 1024
 GIT_MAX_HOSTS = 8
+DEVICE_SUPPORT_LOCK = threading.Lock()
+DEVICE_SUPPORT_CACHE = [0.0, []]
+DEVICE_SUPPORT_SEEN = {}
 # One helper serves every host: Git passes the host on stdin, and the helper reads
 # the two-line credential file written for that host. Tokens never appear in argv.
 GIT_HELPER = (
@@ -329,6 +347,8 @@ def marker_facts():
     if isinstance(marker, dict):
         facts["git_hosts"] = hosts
     facts["git_auth"] = bool(token_ok and isinstance(marker, dict))
+    facts["apple_auth"] = os.path.isfile(
+        os.path.join(home_dir(), *APPLE_DIR, "credentials.json"))
     if "git_host" not in facts and hosts:
         facts["git_host"] = hosts[0]
     return facts
@@ -347,6 +367,279 @@ def tools_facts():
         TOOLS_CACHE[0] = time.time() + TOOLS_TTL
         TOOLS_CACHE[1] = facts
     return dict(facts)
+
+
+def device_support_root():
+    return os.path.join(home_dir(), "Library", "Developer", "Xcode",
+                        "iOS DeviceSupport")
+
+
+def valid_device_support_name(name):
+    return isinstance(name, str) and bool(DEVICE_SUPPORT_NAME.fullmatch(name))
+
+
+def device_support_symbols(directory):
+    direct = os.path.join(directory, "Symbols")
+    if os.path.isdir(direct) and not os.path.islink(direct):
+        return direct
+    try:
+        for entry in os.scandir(directory):
+            if entry.is_dir(follow_symlinks=False) and entry.name in (
+                    "arm64e", "arm64", "x86_64"):
+                candidate = os.path.join(entry.path, "Symbols")
+                if os.path.isdir(candidate) and not os.path.islink(candidate):
+                    return candidate
+    except OSError:
+        pass
+    return ""
+
+
+def device_support_signature(path):
+    files = 0
+    size = 0
+    newest = 0
+    for base, _dirs, names in os.walk(path):
+        for name in names:
+            full = os.path.join(base, name)
+            try:
+                info = os.lstat(full)
+            except OSError:
+                continue
+            files += 1
+            size += info.st_size
+            if info.st_mtime_ns > newest:
+                newest = info.st_mtime_ns
+    return files, size, newest
+
+
+def scan_device_support():
+    root = device_support_root()
+    now = time.time()
+    entries = []
+    seen = set()
+    try:
+        listing = list(os.scandir(root))
+    except OSError:
+        listing = []
+    for item in listing:
+        name = item.name
+        if not valid_device_support_name(name) or not item.is_dir(follow_symlinks=False):
+            continue
+        seen.add(name)
+        symbols = device_support_symbols(item.path)
+        copying = any(os.path.exists(os.path.join(item.path, lock))
+                      for lock in DEVICE_SUPPORT_LOCKS)
+        files = 0
+        size = 0
+        ready = False
+        if symbols:
+            files, size, newest = device_support_signature(item.path)
+            signature = (files, size, newest)
+            with DEVICE_SUPPORT_LOCK:
+                previous = DEVICE_SUPPORT_SEEN.get(name)
+                if previous and previous[0] == signature:
+                    since = previous[1]
+                else:
+                    since = now
+                    DEVICE_SUPPORT_SEEN[name] = [signature, since]
+            tmp_dir = os.path.join(item.path, ".tmp")
+            tmp_busy = False
+            if os.path.isdir(tmp_dir):
+                for _base, _dirs, names in os.walk(tmp_dir):
+                    if names:
+                        tmp_busy = True
+                        break
+            ready = (files > 0 and size > 0 and not tmp_busy
+                     and now - since >= DEVICE_SUPPORT_STABLE_SECS)
+        else:
+            with DEVICE_SUPPORT_LOCK:
+                DEVICE_SUPPORT_SEEN.pop(name, None)
+        entries.append({"name": name, "files": files, "bytes": size,
+                        "symbols": bool(symbols), "copying": bool(copying),
+                        "ready": bool(ready)})
+    with DEVICE_SUPPORT_LOCK:
+        for name in list(DEVICE_SUPPORT_SEEN):
+            if name not in seen:
+                DEVICE_SUPPORT_SEEN.pop(name, None)
+    entries.sort(key=lambda entry: entry["name"])
+    return entries
+
+
+def device_support_entries():
+    now = time.time()
+    with DEVICE_SUPPORT_LOCK:
+        if DEVICE_SUPPORT_CACHE[0] > now:
+            return [dict(entry) for entry in DEVICE_SUPPORT_CACHE[1]]
+    entries = scan_device_support()
+    with DEVICE_SUPPORT_LOCK:
+        DEVICE_SUPPORT_CACHE[0] = time.time() + DEVICE_SUPPORT_TTL
+        DEVICE_SUPPORT_CACHE[1] = entries
+        return [dict(entry) for entry in entries]
+
+
+def invalidate_device_support():
+    with DEVICE_SUPPORT_LOCK:
+        DEVICE_SUPPORT_CACHE[0] = 0.0
+        DEVICE_SUPPORT_SEEN.clear()
+
+
+class LimitedReader:
+    """A read-only view of exactly length bytes from a request body."""
+
+    def __init__(self, stream, length):
+        self.stream = stream
+        self.left = length
+
+    def read(self, size=-1):
+        if self.left <= 0:
+            return b""
+        if size is None or size < 0 or size > self.left:
+            size = self.left
+        data = self.stream.read(min(size, 1024 * 1024, self.left))
+        if not data:
+            raise EOFError("upload ended early")
+        self.left -= len(data)
+        return data
+
+
+def restore_device_support(stream, length, name):
+    ctx = console_context()
+    root = os.path.join(ctx["home"], "Library", "Developer", "Xcode",
+                        "iOS DeviceSupport")
+    os.makedirs(root, mode=0o755, exist_ok=True)
+    chown_user(ctx, root)
+    staging = tempfile.mkdtemp(prefix=".restore-", dir=root)
+    chown_user(ctx, staging)
+    files = 0
+    total = 0
+    try:
+        reader = LimitedReader(stream, length)
+        with tarfile.open(fileobj=reader, mode="r|gz") as archive:
+            for member in archive:
+                raw = member.name.replace("\\", "/")
+                while raw.startswith("./"):
+                    raw = raw[2:]
+                raw = raw.rstrip("/")
+                if not raw:
+                    continue
+                parts = raw.split("/")
+                if any(not part or part in (".", "..") for part in parts):
+                    raise ValueError("unsafe archive member")
+                if parts[0] != name:
+                    raise ValueError("archive must contain the %s folder" % name)
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    raise ValueError("links and devices are not allowed in symbols")
+                target = os.path.join(staging, *parts)
+                if not os.path.abspath(target).startswith(
+                        os.path.abspath(staging) + os.sep):
+                    raise ValueError("unsafe archive member")
+                if member.isdir():
+                    os.makedirs(target, mode=0o755, exist_ok=True)
+                    continue
+                if not member.isfile():
+                    raise ValueError("unsupported archive member")
+                if total + member.size > DEVICE_SUPPORT_MAX_EXTRACTED:
+                    raise ValueError("symbols archive is too large")
+                if files + 1 > DEVICE_SUPPORT_MAX_FILES:
+                    raise ValueError("symbols archive has too many files")
+                os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise ValueError("could not read archive member")
+                with open(target, "wb") as output:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
+                os.chmod(target, member.mode & 0o777)
+                try:
+                    os.utime(target, (member.mtime, member.mtime))
+                except (OSError, OverflowError):
+                    pass
+                files += 1
+                total += member.size
+        source = os.path.join(staging, name)
+        if not os.path.isdir(source) or not device_support_symbols(source):
+            raise ValueError("archive does not contain a complete DeviceSupport folder")
+        target = os.path.join(root, name)
+        if os.path.isdir(target) and not os.path.islink(target):
+            shutil.rmtree(target)
+        elif os.path.lexists(target):
+            os.unlink(target)
+        os.replace(source, target)
+        shutil.rmtree(staging, ignore_errors=True)
+        hand_over(target)
+        invalidate_device_support()
+        return {"path": target, "files": files, "bytes": total}
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def valid_apple_request(payload):
+    if not isinstance(payload, dict):
+        return None, "invalid JSON body"
+    key_id = payload.get("keyId")
+    issuer_id = payload.get("issuerId")
+    private_key = payload.get("privateKey")
+    if not isinstance(key_id, str) or not re.fullmatch(r"[A-Za-z0-9]{10}", key_id):
+        return None, "keyId must be a 10-character App Store Connect key ID"
+    if not isinstance(issuer_id, str) or not re.fullmatch(
+            r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+            r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}", issuer_id):
+        return None, "issuerId must be the App Store Connect issuer UUID"
+    if not isinstance(private_key, str) or len(private_key) > 8192 \
+            or "\x00" in private_key \
+            or not private_key.lstrip().startswith("-----BEGIN PRIVATE KEY-----") \
+            or "-----END PRIVATE KEY-----" not in private_key:
+        return None, "privateKey must be the downloaded .p8 PEM file"
+    return {"keyId": key_id, "issuerId": issuer_id,
+            "privateKey": private_key.strip() + "\n"}, ""
+
+
+def apply_apple_setup(payload):
+    request, error = valid_apple_request(payload)
+    if error:
+        return None, error
+    ctx = console_context()
+    directory = os.path.join(ctx["home"], *APPLE_DIR)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        chown_user(ctx, directory)
+        os.chmod(directory, 0o700)
+        for name in os.listdir(directory):
+            if name.startswith("AuthKey_") and name.endswith(".p8"):
+                try:
+                    os.unlink(os.path.join(directory, name))
+                except OSError:
+                    pass
+        key_path = os.path.join(directory, "AuthKey_%s.p8" % request["keyId"])
+        write_user_file(ctx, key_path, request["privateKey"].encode(), 0o600)
+        metadata = {"keyId": request["keyId"], "issuerId": request["issuerId"],
+                    "keyPath": key_path}
+        write_user_file(ctx, os.path.join(directory, "credentials.json"),
+                        json.dumps(metadata, indent=2) + "\n", 0o600)
+        env = (
+            "export IOS_CI_ASC_KEY_ID='%s'\n"
+            "export IOS_CI_ASC_ISSUER_ID='%s'\n"
+            "export IOS_CI_ASC_KEY_PATH='%s'\n"
+        ) % (request["keyId"], request["issuerId"], key_path)
+        write_user_file(ctx, os.path.join(directory, "env.sh"), env, 0o600)
+        shell = (
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "key=\"$(cd \"$(dirname \"$0\")\" && pwd)/AuthKey_%s.p8\"\n"
+            "case \" $* \" in\n"
+            "  *\" -version \"*|*\" -help \"*|*\" -usage \"*|*\" -list \"*|*\" -showsdks \"*|*\" -showdestinations \"*)"
+            " exec /usr/bin/xcodebuild \"$@\" ;;\n"
+            "esac\n"
+            "exec /usr/bin/xcodebuild \"$@\" -allowProvisioningUpdates \\\n"
+            "  -authenticationKeyPath \"$key\" \\\n"
+            "  -authenticationKeyID '%s' \\\n"
+            "  -authenticationKeyIssuerID '%s'\n"
+        ) % (request["keyId"], request["keyId"], request["issuerId"])
+        write_user_file(ctx, os.path.join(directory, "xcodebuild"), shell, 0o700)
+    except OSError as exc:
+        return None, "could not install the Apple API key: %s" % exc
+    return {"keyId": request["keyId"], "issuerId": request["issuerId"],
+            "keyPath": key_path}, ""
 
 
 def phone_facts():
@@ -1450,6 +1743,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.stream_frames()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
+        if url.path == "/device-support":
+            return self.send(json.dumps({"entries": device_support_entries()}),
+                             kind="application/json")
+        if url.path == "/device-support.tar.gz":
+            return self.device_support_export(query)
         if url.path == "/phone":
             force = query.get("refresh", ["0"])[0] == "1"
             log_tail = ""
@@ -1593,6 +1891,95 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(f"key {name}")
         return self.send("not found", status=404)
 
+    def device_support_export(self, query):
+        name = query.get("name", [""])[0]
+        if not valid_device_support_name(name):
+            return self.send("bad device support name", status=400)
+        root = device_support_root()
+        path = os.path.join(root, name)
+        if not os.path.isdir(path) or os.path.islink(path):
+            return self.send("device support not found", status=404)
+        if not device_support_symbols(path):
+            return self.send("device support is not ready", status=409)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/gzip")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            self.connection.settimeout(60)
+        except OSError:
+            pass
+        env = dict(os.environ)
+        env["COPYFILE_DISABLE"] = "1"
+        tar_proc = subprocess.Popen(
+            ["tar", "-cf", "-", "-C", root, name],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+        gzip_proc = subprocess.Popen(
+            ["gzip", "-1"], stdin=tar_proc.stdout,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        tar_proc.stdout.close()
+        try:
+            while True:
+                chunk = gzip_proc.stdout.read(256 * 1024)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            for proc in (gzip_proc, tar_proc):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            for proc in (gzip_proc, tar_proc):
+                try:
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            try:
+                gzip_proc.stdout.close()
+            except OSError:
+                pass
+
+    def device_support_restore(self, query):
+        name = query.get("name", [""])[0]
+        if not valid_device_support_name(name):
+            return self.send("bad device support name", status=400)
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self.send("Content-Length required", status=400)
+        if not 1 <= length <= DEVICE_SUPPORT_MAX_UPLOAD:
+            return self.send("symbols archive must be 1 byte to 8 GiB", status=400)
+        self.close_connection = True
+        try:
+            result = restore_device_support(self.rfile, length, name)
+        except (OSError, ValueError, tarfile.TarError, EOFError) as exc:
+            return self.send(json.dumps({"error": str(exc)[:300]}),
+                             kind="application/json", status=400)
+        return self.send(json.dumps(result), kind="application/json")
+
+    def apple_setup(self):
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self.send("Content-Length required", status=400)
+        if not 1 <= length <= APPLE_BODY_MAX:
+            return self.send("Apple credential body is too large", status=400)
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return self.send("invalid JSON body", status=400)
+        result, error = apply_apple_setup(payload)
+        if error:
+            return self.send(json.dumps({"error": error}),
+                             kind="application/json", status=400)
+        return self.send(json.dumps(result), kind="application/json")
+
     def git_setup(self):
         """POST /git-setup: identity, token and credential helper for the console user."""
         try:
@@ -1644,6 +2031,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send("forbidden", status=403)
         if url.path == "/git-setup":
             return self.git_setup()
+        if url.path == "/apple-setup":
+            return self.apple_setup()
+        if url.path == "/device-support":
+            return self.device_support_restore(query)
         if url.path != "/upload":
             return self.send("not found", status=404)
         name = query.get("name", [""])[0]
